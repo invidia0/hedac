@@ -50,6 +50,7 @@ This repository now includes a ROS 2 package at the repository root (`hedac_ros2
 - subscribes to PX4 local position (`/fmu/out/vehicle_local_position`),
 - runs HEDAC from external vehicle state (no internal dynamics stepping),
 - publishes typed command vectors as `Float32MultiArray [vx, vy, 1]` to `command`.
+- is built with `ament_cmake` (with `ament_cmake_python` for Python package install).
 
 Build from your ROS 2 workspace root:
 

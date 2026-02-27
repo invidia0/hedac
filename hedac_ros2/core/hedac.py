@@ -42,8 +42,9 @@ class HEDACAlgorithm:
         self.params = params
         self.map_loader = map_loader
         self.map = map_loader.load()
-        self.width = self.map.shape[0]
-        self.height = self.map.shape[1]
+        # map is (H, W); agent positions are (x, y)
+        self.width = self.map.shape[1]
+        self.height = self.map.shape[0]
         self.goal_density = goal_density
         self.current_goal_density = self.goal_density.copy()
 
@@ -103,8 +104,7 @@ class HEDACAlgorithm:
 
         # Hyperparameter optimization controls
         self.fit_interval = int(params.get("gpr.fit_interval", 10) or 10)
-
-        self.last_fit_step = -1
+        self.last_gp_update_step = -1
         self.new_data_since_last_fit = False
 
         self.wall_avoidance_weight = float(
@@ -180,12 +180,6 @@ class HEDACAlgorithm:
 
             if filtered_new.size > 0:
                 self.dataset = np.vstack((self.dataset, filtered_new))
-
-        if (
-            self.max_dataset_size is not None
-            and self.dataset.shape[0] > self.max_dataset_size
-        ):
-            self.dataset = self.dataset[-self.max_dataset_size :]
 
         return self.dataset, filtered_new
 
@@ -379,52 +373,61 @@ class HEDACAlgorithm:
                 else:
                     self.dataset = np.vstack((self.dataset, new_observations))
                 added_new_data = True
-                if (
-                    self.max_dataset_size is not None
-                    and self.dataset.shape[0] > self.max_dataset_size
-                ):
-                    self.dataset = self.dataset[-self.max_dataset_size :]
-
-        # Polish dataset from duplicates
-        if self.dataset.shape[0] > 0:
-            # Round positions to nearest integer grid cell for duplicate removal
-            rounded_positions = np.round(self.dataset[:, :2]).astype(int)
-            _, unique_indices = np.unique(rounded_positions, axis=0, return_index=True)
-            self.dataset = self.dataset[unique_indices]
 
         if added_new_data:
+            if self.dataset.shape[0] > 0:
+                rounded_positions = np.round(self.dataset[:, :2]).astype(int)
+                _, unique_indices = np.unique(rounded_positions, axis=0, return_index=True)
+                self.dataset = self.dataset[unique_indices]
+            if (
+                self.max_dataset_size is not None
+                and self.dataset.shape[0] > self.max_dataset_size
+            ):
+                if self.gp_std_normalized is not None:
+                    point_uncertainty = self._sample_map_at_points(
+                        self.gp_std_normalized, self.dataset[:, :2]
+                    )
+                    keep_indices = np.argsort(point_uncertainty)[-self.max_dataset_size :]
+                    keep_indices = np.sort(keep_indices)
+                    self.dataset = self.dataset[keep_indices]
+                else:
+                    self.dataset = self.dataset[-self.max_dataset_size :]
             self.new_data_since_last_fit = True
 
         if self.dataset.shape[0] >= self.min_samples:
-            x_train = self.dataset[:, :2]
-            y_train = self.dataset[:, 2]
-
-            should_optimize = (
-                self.new_data_since_last_fit
-                and (step_num - self.last_fit_step) >= self.fit_interval
+            should_run_update = (
+                self.gp_mean is None
+                or (
+                    added_new_data
+                    and (step_num - self.last_gp_update_step) >= self.fit_interval
+                )
             )
+            if should_run_update:
+                x_train = self.dataset[:, :2]
+                y_train = self.dataset[:, 2]
 
-            if should_optimize:
-                self.gpr_model.fit(x_train, y_train)
-                self.last_fit_step = step_num
-                self.new_data_since_last_fit = False
+                if self.new_data_since_last_fit:
+                    self.gpr_model.fit(x_train, y_train)
+                    self.new_data_since_last_fit = False
 
-            pred = self.gpr_model.predict(self.grid_points, return_std=True)
-            y_pred, y_std = cast(Tuple[np.ndarray, np.ndarray], pred)
+                pred = self.gpr_model.predict(self.grid_points, return_std=True)
+                y_pred, y_std = cast(Tuple[np.ndarray, np.ndarray], pred)
 
-            gp_mean = y_pred.reshape(self.map.shape)
-            gp_std = y_std.reshape(self.map.shape)
-            self.gp_mean = gp_mean
-            self.gp_std = gp_std
-            self.gp_std_normalized = min_max_normalize(gp_std)
-            self.current_goal_density = self._combine_mean_std_density(
-                gp_mean, gp_std, gamma=self.combo_gamma, map_array=self.map
-            )
+                gp_mean = y_pred.reshape(self.map.shape)
+                gp_std = y_std.reshape(self.map.shape)
+                self.gp_mean = gp_mean
+                self.gp_std = gp_std
+                self.gp_std_normalized = min_max_normalize(gp_std)
+                self.current_goal_density = self._combine_mean_std_density(
+                    gp_mean, gp_std, gamma=self.combo_gamma, map_array=self.map
+                )
+                self.last_gp_update_step = step_num
         else:
             self.gp_mean = None
             self.gp_std = None
             self.gp_std_normalized = None
             self.current_goal_density = self.goal_density
+            self.last_gp_update_step = -1
 
     def _execute_step_core(self, agents: List[VirtualAgent], step_num: int = 0) -> float:
         """

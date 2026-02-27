@@ -36,10 +36,11 @@ class HEDACParams:
         self.max_dx = agents.get("max_velocity", 1.0)
         self.agent_radius = agents.get("agent_radius", 0.5)
         self.min_kernel_val = agents.get("min_kernel_val", 0.01)
+        self.observations_range = agents.get("observations_range", 20.0)
 
         # Multi-agent parameters
-        multi = config.get("multi_agent", {})
-        self.sens_range = multi.get("sensing_range", 10.0)
+        # multi = config.get("multi_agent", {})
+        # self.sens_range = multi.get("sensing_range", 10.0)
 
         # Map parameters
         self.map_config = config.get("map", {})

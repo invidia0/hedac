@@ -5,7 +5,7 @@ simulation:
   random_seed: 42
 
 heat_equation:
-  alpha: 1.0
+  alpha: 5.0
   source_strength: 1.0
   beta: 0.1
   local_cooling: 0.1
@@ -16,38 +16,41 @@ agents:
   agent_radius: 5.0
   min_kernel_val: 0.000001
   wall_avoidance_weight: 1.0
-
-multi_agent:
-  sensing_range: 10.0
+  observations_range: 30.0
 
 gpr:
   gamma: 0.0
   obs_noise_std: 0.01
-  obs_per_step: 10
-  min_samples: 10
+  obs_per_step: 5
+  min_samples: 2
   use_filter: true
   take_threshold: 0.15
   remove_threshold: -1
-  max_dataset_size: 500
-  fit_interval: 10
+  max_dataset_size: 200
+  fit_interval: 5
 
 map:
-  size: [250, 250]
+  size: [300, 300]
   resolution: 1.0
 
 goal_density:
-  type: "gaussian_mixture"
-  num_peaks: 1
+  mean: [200, 200]
+  cov: [[700, 0.0], [0.0, 700]]
 
 ros:
   fmu_prefix: ""
   command_topic: "command"  # Typed Float32MultiArray command vectors ([vx, vy, 1])
   vehicle_local_position_topic: "/fmu/out/vehicle_local_position"
   control_rate_hz: 10.0
-  viz_enabled: false
+  viz_enabled: true
   viz_rate_hz: 1.0
   viz_topic_prefix: "hedac/debug"
   viz_frame_id: "map"
+  px4_anchor_xy: [100.0, 100.0]
+  boundary_enabled: true
+  boundary_margin_cells: 50.0
+  boundary_weight: 4.0
   viz_max_traj_points: 2000
+  viz_observations_max_points: 100
   viz_mesh_resource: ""  # package://... or file://... or relative path from config dir
   viz_mesh_scale: 1.0

@@ -80,7 +80,9 @@ class VirtualAgent:
 
         height, width = true_density_map.shape
         angles = np.linspace(0.0, 2.0 * np.pi, int(n_samples), endpoint=False)
-        distances = np.random.uniform(0.0, self._observations_range, size=int(n_samples))
+        distances = self._observations_range * np.sqrt(
+            np.random.uniform(0.0, 1.0, size=int(n_samples))
+        )
 
         observations = []
         for angle, dist in zip(angles, distances):
@@ -92,7 +94,7 @@ class VirtualAgent:
                 (sample_x < 0.0 or sample_x >= width or sample_y < 0.0 or sample_y >= height)
                 and attempts < max_resample
             ):
-                dist = float(np.random.uniform(0.0, self._observations_range))
+                dist = float(self._observations_range * np.sqrt(np.random.uniform(0.0, 1.0)))
                 sample_x = float(self.position[0] + dist * np.cos(angle))
                 sample_y = float(self.position[1] + dist * np.sin(angle))
                 attempts += 1
