@@ -1,27 +1,13 @@
-"""
-HEDAC: Heat Equation Driven Area Coverage
-
-This is a cleaned implementation of the HEDAC algorithm for multi-agent ergodic control.
-Based on the paper: "Heat Equation Driven Area Coverage" by Sarah Dean et al.
-"""
+import os
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
-from typing import Tuple, Optional, Union, Dict, Any
 import yaml
-import os
 
 
 class HEDACParams:
     """
     Parameters for HEDAC algorithm loaded from YAML file.
-
-    Usage:
-        # Load from YAML file
-        params = HEDACParams.from_yaml('configs/default_params.yaml')
-
-        # Access parameters
-        print(params.num_agents)
-        print(params.heat_equation['alpha'])
     """
 
     def __init__(self, config: Dict[str, Any]):
@@ -33,10 +19,8 @@ class HEDACParams:
         """
         self._config = config
 
-        # Extract commonly used parameters for convenience
+        # Core simulation parameters used by ROS2 bridge + HEDAC core.
         sim = config.get("simulation", {})
-        self.num_steps = sim.get("num_steps", 1000)
-        self.num_agents = sim.get("num_agents", 1)
         self.dt = sim.get("dt", 0.1)
         self.random_seed = sim.get("random_seed", 42)
 
@@ -50,33 +34,25 @@ class HEDACParams:
         # Agent parameters
         agents = config.get("agents", {})
         self.max_dx = agents.get("max_velocity", 1.0)
-        self.max_ddx = agents.get("max_acceleration", 0.5)
-        self.max_dtheta = agents.get("max_angular_velocity", np.pi / 4)
-        self.max_ddtheta = agents.get("max_angular_acceleration", np.pi / 8)
-        self.dt_agent = agents.get("dt_agent", 0.1)
         self.agent_radius = agents.get("agent_radius", 0.5)
         self.min_kernel_val = agents.get("min_kernel_val", 0.01)
-
-        # Sensor parameters
-        sensor = config.get("sensor", {})
-        self.fov_deg = sensor.get("fov_degrees", 90.0)
-        self.fov_depth = sensor.get("fov_depth", 5.0)
 
         # Multi-agent parameters
         multi = config.get("multi_agent", {})
         self.sens_range = multi.get("sensing_range", 10.0)
-        self.min_safe_range = multi.get("min_safe_distance", 1.0)
 
         # Map parameters
         self.map_config = config.get("map", {})
         self.resolution = self.map_config.get("resolution", 1.0)
 
-        # gpr parameters
-        gpr_config = config.get("gpr", {})
-        self.length_scale = gpr_config.get("length_scale", 1.0)
-        self.sigma_f = gpr_config.get("sigma_f", 1.0)
-        self.noise_level = gpr_config.get("noise_level", 0.1)
-        self.alpha_gpr = gpr_config.get("alpha", 1e-10)
+        # ROS integration parameters
+        ros_config = config.get("ros", {})
+        self.ros_fmu_prefix = str(ros_config.get("fmu_prefix", ""))
+        self.ros_command_topic = str(ros_config.get("command_topic", "command"))
+        self.ros_vehicle_local_position_topic = str(
+            ros_config.get("vehicle_local_position_topic", "/fmu/out/vehicle_local_position")
+        )
+        self.ros_control_rate_hz = float(ros_config.get("control_rate_hz", 10.0))
 
         # Grid dimensions (set after loading map)
         self.width = 50
@@ -131,7 +107,7 @@ class HEDACParams:
         Get parameter by key (supports nested keys with '.').
 
         Args:
-            key: Parameter key (e.g., 'simulation.num_steps' or 'alpha')
+            key: Parameter key (e.g., 'simulation.dt' or 'alpha')
             default: Default value if key not found
 
         Returns:
@@ -162,7 +138,10 @@ class HEDACParams:
 
     def __repr__(self) -> str:
         """String representation."""
-        return f"HEDACParams(agents={self.num_agents}, steps={self.num_steps}, map={self.width}x{self.height})"
+        return (
+            f"HEDACParams(dt={self.dt}, seed={self.random_seed}, "
+            f"map={self.width}x{self.height})"
+        )
 
 
 class MapLoader:
@@ -267,52 +246,52 @@ def compute_ergodic_metric(
     return ergodic_metric
 
 
-def compute_ergodic_metric_vectorized(
-    coverage_histories: np.ndarray,
-    target_distribution: np.ndarray,
-    map_array: np.ndarray,
-) -> np.ndarray:
-    """
-    Compute ergodic metric over time for multiple agents.
+# def compute_ergodic_metric_vectorized(
+#     coverage_histories: np.ndarray,
+#     target_distribution: np.ndarray,
+#     map_array: np.ndarray,
+# ) -> np.ndarray:
+#     """
+#     Compute ergodic metric over time for multiple agents.
 
-    Args:
-        coverage_histories: Array of shape (T, H, W) or (T, N, H, W) where
-                           T=timesteps, N=agents, H=height, W=width
-        target_distribution: Target distribution (H, W)
-        map_array: Binary map (H, W)
+#     Args:
+#         coverage_histories: Array of shape (T, H, W) or (T, N, H, W) where
+#                            T=timesteps, N=agents, H=height, W=width
+#         target_distribution: Target distribution (H, W)
+#         map_array: Binary map (H, W)
 
-    Returns:
-        Ergodic metric over time (T,) or (T, N)
-    """
-    free_mask = map_array == 0
+#     Returns:
+#         Ergodic metric over time (T,) or (T, N)
+#     """
+#     free_mask = map_array == 0
 
-    if coverage_histories.ndim == 3:
-        # Single agent: (T, H, W)
-        # Normalize each timestep
-        sums = np.sum(coverage_histories, axis=(1, 2), keepdims=True)
-        coverage_normalized = coverage_histories / (sums + 1e-10)
+#     if coverage_histories.ndim == 3:
+#         # Single agent: (T, H, W)
+#         # Normalize each timestep
+#         sums = np.sum(coverage_histories, axis=(1, 2), keepdims=True)
+#         coverage_normalized = coverage_histories / (sums + 1e-10)
 
-        # Compute L2 distance at each timestep
-        diff = (coverage_normalized - target_distribution[None, :, :]) * free_mask[
-            None, :, :
-        ]
-        metrics = np.sqrt(np.sum(diff**2, axis=(1, 2)))
+#         # Compute L2 distance at each timestep
+#         diff = (coverage_normalized - target_distribution[None, :, :]) * free_mask[
+#             None, :, :
+#         ]
+#         metrics = np.sqrt(np.sum(diff**2, axis=(1, 2)))
 
-    elif coverage_histories.ndim == 4:
-        # Multiple agents: (T, N, H, W)
-        sums = np.sum(coverage_histories, axis=(2, 3), keepdims=True)
-        coverage_normalized = coverage_histories / (sums + 1e-10)
+#     elif coverage_histories.ndim == 4:
+#         # Multiple agents: (T, N, H, W)
+#         sums = np.sum(coverage_histories, axis=(2, 3), keepdims=True)
+#         coverage_normalized = coverage_histories / (sums + 1e-10)
 
-        diff = (
-            coverage_normalized - target_distribution[None, None, :, :]
-        ) * free_mask[None, None, :, :]
-        metrics = np.sqrt(np.sum(diff**2, axis=(2, 3)))
-    else:
-        raise ValueError(
-            f"Unexpected coverage_histories shape: {coverage_histories.shape}"
-        )
+#         diff = (
+#             coverage_normalized - target_distribution[None, None, :, :]
+#         ) * free_mask[None, None, :, :]
+#         metrics = np.sqrt(np.sum(diff**2, axis=(2, 3)))
+#     else:
+#         raise ValueError(
+#             f"Unexpected coverage_histories shape: {coverage_histories.shape}"
+#         )
 
-    return metrics
+#     return metrics
 
 
 # For backward compatibility - can be removed once migration is complete

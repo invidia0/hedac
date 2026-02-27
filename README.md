@@ -37,12 +37,52 @@ pip install -e .
 # Run with default configuration
 uv run python examples/run_hedac.py --config configs/default_params.yaml
 
-# Run with single agent simple config
-uv run python examples/run_hedac.py --config configs/single_agent_simple.yaml
+# Run with PX4 SITL-oriented config profile
+uv run python examples/run_hedac.py --config configs/sitl_px4_params.yaml --no-plot
 
 # Run GP single-robot debugging example
 uv run python examples/run_gp_single_robot.py --config configs/default_params.yaml
 ```
+
+### ROS 2 + PX4 SITL Usage
+
+This repository now includes a ROS 2 package at the repository root (`hedac_ros2`) that:
+- subscribes to PX4 local position (`/fmu/out/vehicle_local_position`),
+- runs HEDAC from external vehicle state (no internal dynamics stepping),
+- publishes typed command vectors as `Float32MultiArray [vx, vy, 1]` to `command`.
+
+Build from your ROS 2 workspace root:
+
+```bash
+colcon build --packages-select hedac_ros2 --symlink-install
+source install/setup.bash
+```
+
+Run with the packaged SITL config:
+
+```bash
+ros2 launch hedac_ros2 hedac_px4.launch.py
+```
+
+Run standalone matplotlib visualizer (non-blocking, subscribes to debug topics):
+
+```bash
+ros2 run hedac_ros2 hedac_matplotlib_visualizer
+```
+
+Or launch the visualizer with launch arguments:
+
+```bash
+ros2 launch hedac_ros2 hedac_visualization.launch.py
+```
+
+Override config file:
+
+```bash
+ros2 launch hedac_ros2 hedac_px4.launch.py hedac_config_path:=/abs/path/to/sitl_px4_params.yaml
+```
+
+Recommended HEDAC SITL config: `configs/sitl_px4_params.yaml`.
 
 ### Python API Usage
 
@@ -234,6 +274,7 @@ hedac/
 │   ├── run_decentralized_hedac.py  # Decentralized version
 │   └── debug_gradient.py        # Debug visualization
 ├── configs/                      # Configuration files
+├── hedac_ros2/                   # ROS 2 bridge package (PX4 SITL integration)
 ├── maps/                         # Map files
 ├── pyproject.toml               # Project dependencies
 └── README.md                    # This file

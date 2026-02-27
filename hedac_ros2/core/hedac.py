@@ -1,10 +1,8 @@
-"""
-Main HEDAC algorithm implementation.
-"""
+"""Main HEDAC algorithm implementation."""
 
-import os
+from typing import List, Optional, Tuple, cast
+
 import numpy as np
-from typing import Optional, List, Dict, Any, Tuple, cast
 
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF, WhiteKernel, ConstantKernel as C
@@ -12,15 +10,14 @@ from sklearn.gaussian_process.kernels import RBF, WhiteKernel, ConstantKernel as
 from ..core.base import HEDACParams, MapLoader, compute_ergodic_metric
 from ..utils.math_utils import (
     calculate_gradient,
-    update_heat,
-    create_agent_block,
-    clamp_kernel_1d,
-    normalize_to_pdf,
-    min_max_normalize,
     bilinear_interpolate,
+    clamp_kernel_1d,
+    create_agent_block,
+    min_max_normalize,
+    normalize_to_pdf,
+    update_heat,
 )
-from ..models.agents import AgentLike, AgentTeam
-from ..utils.visualize_gp import visualize_gp_debug
+from ..models.agents import VirtualAgent
 
 
 class HEDACAlgorithm:
@@ -67,12 +64,6 @@ class HEDACAlgorithm:
         self.kernel_size = self.coverage_block.shape[0]
         self.half_kernel = self.kernel_size // 2
 
-        # GP hyperparameters (fixed, no optimization)
-        self.length_scale = float(params.get("gpr.length_scale", 1.0) or 1.0)
-        self.sigma_f = float(params.get("gpr.sigma_f", 1.0) or 1.0)
-        self.noise_level = float(params.get("gpr.noise_level", 0.1) or 0.1)
-        self.gpr_impl = str(params.get("gpr.implementation", "handcoded"))
-
         self.kernel = (
             C(1.0, constant_value_bounds=(1e-3, 1e3))
             * RBF(length_scale=1.0, length_scale_bounds=(1e-3, 1e3))  # space
@@ -116,14 +107,8 @@ class HEDACAlgorithm:
         self.last_fit_step = -1
         self.new_data_since_last_fit = False
 
-        # GP debug visualization
-        self.gp_debug_enabled = bool(params.get("visualization.gp_debug", False))
-        self.gp_debug_interval = int(
-            params.get("visualization.gp_debug_interval", 50) or 50
-        )
-        self.gp_save_frames = bool(params.get("visualization.save_gp_frames", False))
-        self.gp_output_dir = str(
-            params.get("visualization.gp_output_dir", "output/gp_debug")
+        self.wall_avoidance_weight = float(
+            params.get("agents.wall_avoidance_weight", 0.5) or 0.0
         )
 
         # Precompute grid points for GP prediction
@@ -142,25 +127,12 @@ class HEDACAlgorithm:
         # Metrics storage
         self.ergodic_metrics: List[float] = []
 
+        # External control mode state (ROS/PX4 integration)
+        self._external_agent: Optional[VirtualAgent] = None
+        self._external_step_num: int = 0
+
         # Initialize heat field with normalized coverage
         self._init_heat_field()
-
-    # def _normalize_uncertainty(
-    #     self, std_map: np.ndarray, map_array: Optional[np.ndarray] = None
-    # ) -> np.ndarray:
-    #     """Normalize a std map to [0, 1], optionally masking obstacles."""
-    #     if map_array is None:
-    #         return min_max_normalize(std_map)
-
-    #     normalized = np.zeros_like(std_map, dtype=float)
-    #     free_mask = map_array == 0
-    #     if np.any(free_mask):
-    #         free_vals = std_map[free_mask]
-    #         min_val = float(np.min(free_vals))
-    #         max_val = float(np.max(free_vals))
-    #         denom = max(max_val - min_val, 1e-10)
-    #         normalized[free_mask] = (free_vals - min_val) / denom
-    #     return normalized
 
     def _sample_map_at_points(
         self, map_values: np.ndarray, points: np.ndarray
@@ -232,22 +204,10 @@ class HEDACAlgorithm:
         std_norm = min_max_normalize(std_clipped)
 
         combined = np.exp(mean_norm) + np.exp(std_norm) - 2
-
-        return min_max_normalize(np.maximum(combined, 0))
+        combined = np.maximum(combined, 0)
         if map_array is not None:
             combined = combined * (map_array == 0)
-
-    # @property
-    # def goal_density(self) -> np.ndarray:
-    #     """Get goal density."""
-    #     return self._goal_density
-
-    # @goal_density.setter
-    # def goal_density(self, density: np.ndarray):
-    #     """Set goal density and normalize it."""
-    #     normalized = normalize_to_pdf(density, self.map)
-    #     self._goal_density = normalized
-    #     self.true_goal_density = density.copy()  # Store original for observations
+        return min_max_normalize(combined)
 
     def _init_heat_field(self):
         """Initialize heat field from initial coverage."""
@@ -258,7 +218,7 @@ class HEDACAlgorithm:
         # Normalize
         self.heat_field = normalize_to_pdf(self.heat_field, self.map)
 
-    def update_coverage(self, agent: AgentLike):
+    def update_coverage(self, agent: VirtualAgent):
         """
         Update coverage density from agent position.
 
@@ -328,19 +288,6 @@ class HEDACAlgorithm:
         dt_cfl = self.params.dt if alpha == 0 else cfl_safety * dx * dx / (4.0 * alpha)
         dt_heat = min(self.params.dt, dt_cfl)
 
-        # Update heat equation with area-normalized beta and local_cooling
-        # self.heat_field = update_heat_optimized(
-        #     self.heat_field,
-        #     source,
-        #     self.map,
-        #     local_cooling_norm,
-        #     dt_heat,
-        #     alpha,
-        #     self.params.source_strength,
-        #     self._beta_normalized,
-        #     self._local_cooling_normalized,
-        #     dx,
-        # ).astype(np.float32)
         self.heat_field = update_heat(
             self.heat_field,
             source,
@@ -354,7 +301,7 @@ class HEDACAlgorithm:
             dx,
         ).astype(np.float32)
 
-    def get_agent_gradient(self, agent: AgentLike) -> np.ndarray:
+    def get_agent_gradient(self, agent: VirtualAgent) -> np.ndarray:
         """
         Get movement gradient for an agent.
 
@@ -383,9 +330,7 @@ class HEDACAlgorithm:
             agent.position,
             self.map,
             heading=agent.theta,
-            wall_avoidance_weight=float(
-                self.params.get("agents.wall_avoidance_weight", 0.5) or 0.0
-            ),
+            wall_avoidance_weight=self.wall_avoidance_weight,
             kernel_radius=self.half_kernel,
         )
 
@@ -396,10 +341,10 @@ class HEDACAlgorithm:
 
         return gradient
 
-    def collect_observations(self, agent_team: AgentTeam) -> np.ndarray:
-        """Collect noisy observations from all agents."""
+    def collect_observations(self, agents: List[VirtualAgent]) -> np.ndarray:
+        """Collect noisy observations from a list of agents."""
         obs_list = []
-        for agent in agent_team.agents:
+        for agent in agents:
             obs = agent.sense_environment_gp(
                 self.goal_density,
                 noise_std=self.obs_noise_std,
@@ -460,9 +405,6 @@ class HEDACAlgorithm:
             )
 
             if should_optimize:
-                print(
-                    f"Fitting GP at step {step_num} with {self.dataset.shape[0]} samples..."
-                )
                 self.gpr_model.fit(x_train, y_train)
                 self.last_fit_step = step_num
                 self.new_data_since_last_fit = False
@@ -484,120 +426,91 @@ class HEDACAlgorithm:
             self.gp_std_normalized = None
             self.current_goal_density = self.goal_density
 
-    def step(self, agent_team: AgentTeam, step_num: int = 0) -> float:
+    def _execute_step_core(self, agents: List[VirtualAgent], step_num: int = 0) -> float:
         """
-        Execute one step of HEDAC algorithm.
+        Execute one HEDAC update cycle without applying dynamics.
 
-        Args:
-            agent_team: Team of agents
-
-        Returns:
-            Current ergodic metric
+        This updates GP, coverage, heat field, and ergodic metrics for the provided
+        agent states. Dynamics integration is handled by the caller.
         """
         # Collect observations and update GP
-        new_observations = self.collect_observations(agent_team)
+        new_observations = self.collect_observations(agents)
         self.update_gp(new_observations, step_num=step_num)
 
         # Reset local cooling
         self.local_cooling = np.zeros_like(self.map, dtype=float)
 
         # Update coverage from all agents
-        for agent in agent_team.agents:
+        for agent in agents:
             self.update_coverage(agent)
 
         # Update heat field
         self.update_heat_field()
 
         # Compute ergodic metric
-        # coverage_norm = normalize_to_pdf(self.coverage_density, self.map)
         goal_density_norm = normalize_to_pdf(self.goal_density, self.map)
         erg_metric = compute_ergodic_metric(
             self.coverage_density, goal_density_norm, self.map
         )
         self.ergodic_metrics.append(erg_metric)
 
-        # Move agents following gradient
-        for agent in agent_team.agents:
-            gradient = self.get_agent_gradient(agent)
+    def set_external_agent(self, agent: VirtualAgent) -> None:
+        """Set the external pose proxy used by command computation."""
+        self._external_agent = agent
 
-            # Target velocity and heading
-            k_target = 1.0
-            v_target = k_target * gradient * self.params.max_dx
-
-            theta_target = np.arctan2(gradient[1], gradient[0])
-
-            # Update agent
-            agent.track_velocity_and_heading(
-                v_target, theta_target, penalize_lateral=True
-            )
-
-            # Clip position to stay within map boundaries
-            agent.clip_position(0, self.map.shape[1] - 1, 0, self.map.shape[0] - 1)
-
-        if self.gp_debug_enabled and step_num % self.gp_debug_interval == 0:
-            save_path = None
-            if self.gp_save_frames:
-                save_path = os.path.join(
-                    self.gp_output_dir, f"gp_debug_{step_num:05d}.png"
-                )
-            agent = agent_team.agents[0] if len(agent_team.agents) > 0 else None
-            if agent is not None:
-                visualize_gp_debug(
-                    step_num=step_num,
-                    map_array=self.map,
-                    true_goal_density=self.goal_density,
-                    combined_goal_density=self.current_goal_density,
-                    coverage_density=self.coverage_density,
-                    ergodic_metrics=np.array(self.ergodic_metrics),
-                    trajectory=agent.x_hist,
-                    current_position=agent.position,
-                    observations_all=self.all_observations,
-                    observations_filtered=self.dataset,
-                    save_path=save_path,
-                    show=not self.gp_save_frames,
-                )
-
-        return erg_metric
-
-    def run(
+    def compute_velocity_heading_command(
         self,
-        agent_team: AgentTeam,
-        num_steps: Optional[int] = None,
-        verbose: bool = True,
-    ) -> Dict[str, Any]:
+        position_xy: np.ndarray,
+        heading: float = 0.0,
+        step_num: Optional[int] = None,
+    ) -> Tuple[np.ndarray, float]:
         """
-        Run HEDAC algorithm for specified number of steps.
+        Compute desired planar velocity and heading from an externally provided pose.
+
+        This API is intended for ROS/PX4 integration where vehicle dynamics are
+        handled by the simulator/autopilot and HEDAC only computes the control
+        objective.
 
         Args:
-            agent_team: Team of agents
-            num_steps: Number of steps (default from params)
-            verbose: Whether to print progress
+            position_xy: Current position [x, y] in map coordinates.
+            heading: Current heading in radians.
+            step_num: Optional external step index. If not provided, an internal
+                counter is used.
 
         Returns:
-            Dictionary with results
+            Tuple (desired_velocity_xy, desired_heading_rad).
         """
-        if num_steps is None:
-            num_steps = self.params.num_steps
+        pos = np.asarray(position_xy, dtype=float).reshape(-1)
+        if pos.shape[0] != 2:
+            raise ValueError("position_xy must have shape (2,)")
 
-        num_steps = int(num_steps or 0)  # Ensure it's an integer
+        # Keep the external state within map bounds.
+        x = float(np.clip(pos[0], 0.0, float(self.map.shape[1] - 1)))
+        y = float(np.clip(pos[1], 0.0, float(self.map.shape[0] - 1)))
 
-        print_freq_val = self.params.get("output.print_frequency", 100)
-        print_freq = int(print_freq_val) if print_freq_val is not None else 100
+        if self._external_agent is not None:
+            agent = self._external_agent
+        else:
+            raise RuntimeError("External agent not initialized.")
 
-        for step in range(num_steps):
-            if verbose and step % print_freq == 0:
-                print(f"Step {step}/{num_steps}")
+        agent.position = np.array([x, y], dtype=float)
+        if np.isfinite(heading):
+            agent.heading = float(heading)
 
-            erg_metric = self.step(agent_team, step_num=step)
+        active_step = (
+            self._external_step_num if step_num is None else int(step_num)
+        )
+        self._execute_step_core([agent], step_num=active_step)
 
-            if verbose and step % print_freq == 0:
-                print(f"  Ergodic metric: {erg_metric:.6f}")
-                print(f"  GP dataset size: {self.dataset.shape[0]}")
+        gradient = self.get_agent_gradient(agent)
+        v_target = gradient * self.params.max_dx
 
-        return {
-            "ergodic_metrics": np.array(self.ergodic_metrics),
-            "coverage_density": self.coverage_density.copy(),
-            "heat_field": self.heat_field.copy(),
-            "final_positions": agent_team.get_positions(),
-            "trajectories": agent_team.get_histories(),
-        }
+        if np.linalg.norm(gradient) > 1e-12:
+            theta_target = float(np.arctan2(gradient[1], gradient[0]))
+        else:
+            theta_target = float(agent.heading)
+
+        if step_num is None:
+            self._external_step_num += 1
+
+        return v_target, theta_target

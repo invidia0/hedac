@@ -9,8 +9,6 @@ The HEDAC implementation now uses YAML files for configuration instead of Python
 ```yaml
 # my_config.yaml
 simulation:
-  num_steps: 1000
-  num_agents: 4
   dt: 0.1
   random_seed: 42
 
@@ -22,12 +20,9 @@ heat_equation:
 
 agents:
   max_velocity: 1.0
-  max_acceleration: 0.5
-  max_angular_velocity: 0.785
-  max_angular_acceleration: 0.393
-  dt_agent: 0.1
   agent_radius: 0.5
   min_kernel_val: 0.01
+  wall_avoidance_weight: 0.5
 
 map:
   # Option 1: Create obstacle-free map
@@ -40,12 +35,6 @@ map:
 goal_density:
   type: "gaussian_mixture"
   num_peaks: 3
-
-output:
-  save_results: true
-  results_path: "output/results.npz"
-  verbose: true
-  print_frequency: 100
 ```
 
 ### 2. Load and Run
@@ -69,7 +58,7 @@ cd hedac
 python3 examples/run_hedac.py
 
 # Run with custom config
-python3 examples/run_hedac.py --config configs/complex_map_example.yaml
+python3 examples/run_hedac.py --config configs/sitl_px4_params.yaml
 
 # Run without plotting
 python3 examples/run_hedac.py --config my_config.yaml --no-plot
@@ -81,8 +70,6 @@ python3 examples/run_hedac.py --config my_config.yaml --no-plot
 
 ```yaml
 simulation:
-  num_steps: 1000              # Number of simulation steps
-  num_agents: 4                # Number of agents
   dt: 0.1                      # Time step for heat equation
   random_seed: 42              # Random seed for reproducibility
 ```
@@ -101,34 +88,34 @@ heat_equation:
 
 ```yaml
 agents:
-  model_type: "double_integrator"  # Options: "double_integrator", "dubins"
   max_velocity: 1.0            # Maximum velocity (m/s)
-  max_acceleration: 0.5        # Maximum acceleration (m/s^2)
-  max_angular_velocity: 0.785  # Maximum angular velocity (rad/s)
-  max_angular_acceleration: 0.393  # Maximum angular acceleration (rad/s^2)
-  dt_agent: 0.1                # Agent time step
   agent_radius: 0.5            # Agent radius for coverage block
   min_kernel_val: 0.01         # Minimum kernel value threshold
-
-  dubins:
-    forward_speed: 5.0          # Constant forward speed (m/s)
-    max_bank_angle: 30.0        # Maximum bank angle (deg)
-```
-
-### `sensor` Section
-
-```yaml
-sensor:
-  fov_degrees: 90.0            # Field of view angle in degrees
-  fov_depth: 5.0               # Field of view depth in meters
+  wall_avoidance_weight: 0.5   # Weight for obstacle avoidance term
 ```
 
 ### `multi_agent` Section
 
 ```yaml
 multi_agent:
-  sensing_range: 10.0          # Range for agent communication
-  min_safe_distance: 1.0       # Minimum safe distance between agents
+  sensing_range: 10.0          # Range used by virtual agent GP sampling
+```
+
+### `ros` Section
+
+```yaml
+ros:
+  fmu_prefix: ""                               # Optional PX4 topic prefix (e.g., /uav_1)
+  command_topic: "command"                     # Topic to publish typed command vectors for offboard override ([vx, vy, 1])
+  vehicle_local_position_topic: "/fmu/out/vehicle_local_position"
+  control_rate_hz: 10.0                        # Publish/control loop rate
+  viz_enabled: false                           # Enable debug publishers for RViz/matplotlib
+  viz_rate_hz: 1.0                             # Debug visualization publish rate
+  viz_topic_prefix: "hedac/debug"              # Base debug topic path
+  viz_frame_id: "map"                          # Frame id used by debug messages
+  viz_max_traj_points: 2000                    # Max number of stored/published trajectory points
+  viz_mesh_resource: ""                        # package://... or file://... or relative path from config dir
+  viz_mesh_scale: 1.0                          # Mesh marker scale for RViz
 ```
 
 ### `map` Section
@@ -173,26 +160,6 @@ goal_density:
   file_path: "goal_densities/custom.npy"
 ```
 
-### `visualization` Section
-
-```yaml
-visualization:
-  plot_frequency: 10           # Plot every N steps (0 = no plotting)
-  save_video: false            # Save video of simulation
-  video_fps: 30                # Video frames per second
-  video_path: "output/hedac_simulation.mp4"
-```
-
-### `output` Section
-
-```yaml
-output:
-  save_results: true           # Save results to file
-  results_path: "output/results.npz"
-  verbose: true                # Print progress
-  print_frequency: 100         # Print every N steps
-```
-
 ## Accessing Parameters in Code
 
 ### Direct Attribute Access
@@ -201,8 +168,8 @@ output:
 params = HEDACParams.from_yaml('config.yaml')
 
 # Access top-level params
-print(params.num_agents)
-print(params.num_steps)
+print(params.dt)
+print(params.random_seed)
 print(params.alpha)
 ```
 
@@ -219,7 +186,7 @@ map_path = params.get('map.path')
 
 ```python
 # Access any param
-print(params['simulation.num_steps'])
+print(params['simulation.dt'])
 print(params['heat_equation'])
 ```
 
@@ -232,11 +199,10 @@ value = params.get('some.missing.key', default_value=42)
 
 ## Example Config Files
 
-Three example configs are provided:
+Example configs:
 
-1. **`configs/default_params.yaml`** - Default configuration for general use
-2. **`configs/complex_map_example.yaml`** - Example with existing map file
-3. **`configs/single_agent_simple.yaml`** - Minimal single-agent config
+1. **`configs/default_params.yaml`** - Default simulation configuration
+2. **`configs/sitl_px4_params.yaml`** - ROS 2 / PX4 SITL profile (single vehicle)
 
 ## Migrating from Old Dataclass
 
@@ -261,7 +227,7 @@ params = HEDACParams.from_yaml('config.yaml')
 Or create from dict:
 ```python
 config_dict = {
-    'simulation': {'num_steps': 1000, 'num_agents': 4, ...},
+    'simulation': {'dt': 0.1, 'random_seed': 42, ...},
     'heat_equation': {'alpha': 0.1, ...},
     ...
 }
@@ -287,8 +253,8 @@ import yaml
 # Create config programmatically
 config = {
     'simulation': {
-        'num_steps': 500,
-        'num_agents': 2
+        'dt': 0.1,
+        'random_seed': 42
     },
     'map': {
         'size': [30, 30]
