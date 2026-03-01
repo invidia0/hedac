@@ -762,3 +762,36 @@ def calculate_gradient(
         gradient[0] = -boundary_gradient
 
     return gradient
+
+# =============================================================================
+# Ergodic Metric Functions
+# =============================================================================
+
+def compute_ergodic_metric(
+    coverage_density: np.ndarray, target_distribution: np.ndarray, map_array: np.ndarray
+) -> float:
+    """
+    Compute the ergodic metric as L2 distance between coverage and target distributions.
+
+    This follows the standard definition from the ergodic control literature:
+    ergodic_metric = sqrt(sum((coverage - target)^2))
+
+    Args:
+        coverage_density: Coverage density map (unnormalized)
+        target_distribution: Target goal distribution (should be normalized)
+        map_array: Binary map where 1=obstacle, 0=free
+
+    Returns:
+        Ergodic metric value (scalar)
+    """
+    # Normalize coverage density to sum to 1
+    coverage_normalized = coverage_density / (np.sum(coverage_density) + 1e-10)
+
+    # Only consider free cells for the metric
+    free_mask = map_array == 0
+
+    # Compute L2 distance
+    diff = (coverage_normalized - target_distribution) * free_mask
+    ergodic_metric = np.sqrt(np.sum(diff**2))
+
+    return ergodic_metric

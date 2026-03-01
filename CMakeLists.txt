@@ -30,6 +30,12 @@ install(PROGRAMS
   RENAME hedac_matplotlib_visualizer
 )
 
+install(PROGRAMS
+  scripts/gp_server.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME gp_server
+)
+
 install(DIRECTORY
   launch
   config

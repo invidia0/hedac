@@ -16,26 +16,10 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPo
 from std_msgs.msg import Float32MultiArray, Empty
 from visualization_msgs.msg import Marker
 
-from hedac_ros2.core.base import HEDACParams, MapLoader
-from hedac_ros2.core.hedac import HEDACAlgorithm
-from hedac_ros2.models.agents import VirtualAgent
-from hedac_ros2.utils.math_utils import min_max_normalize
+from hedac_ros2.core import MapLoader, HEDACAlgorithm
+from hedac_ros2.models import VirtualAgent
+from hedac_ros2.utils import min_max_normalize
 
-
-def create_single_gaussian_goal(map_loader: MapLoader) -> np.ndarray:
-    map_array = map_loader.load()
-    height, width = map_array.shape
-    x = np.arange(width)
-    y = np.arange(height)
-    grid_x, grid_y = np.meshgrid(x, y)
-    grid_points = np.column_stack([grid_x.ravel(), grid_y.ravel()])
-
-    mean = np.array([[width / 2.0, height / 2.0]])
-    cov = np.array([[[width / 3.0, 0.0], [0.0, height / 3.0]]])
-
-    return create_gaussian_goal_density(
-        grid_points, mean, cov, map_array.shape, map_array
-    )
 
 def gauss_pdf(
     points: np.ndarray, mean: np.ndarray, covariance: np.ndarray
@@ -86,14 +70,12 @@ def create_gaussian_goal_density(
     for mean, cov in zip(means, covariances):
         density += gauss_pdf(grid_points, mean, cov)
 
-    # Normalize
     density = min_max_normalize(density)
-
-    # Reshape and apply map mask
     density_map = density.reshape(map_shape)
     density_map = density_map * (map_array == 0)
 
     return density_map
+
 
 def _yaw_to_quaternion_components(yaw: float) -> tuple[float, float]:
     half_yaw = 0.5 * yaw
@@ -106,71 +88,127 @@ class HEDACPX4Node(Node):
     def __init__(self) -> None:
         super().__init__("hedac_px4_node")
 
-        package_share = get_package_share_directory("hedac_ros2")
-        default_config = os.path.join(package_share, "config", "hedac_px4_params.yaml")
+        # Declare all parameters with defaults
+        self.declare_parameter("simulation.dt", 0.1)
+        self.declare_parameter("simulation.random_seed", 42)
+        self.declare_parameter("heat_equation.alpha", 0.5)
+        self.declare_parameter("heat_equation.source_strength", 3.0)
+        self.declare_parameter("heat_equation.beta", 8000.0)
+        self.declare_parameter("heat_equation.local_cooling", 0.1)
+        self.declare_parameter("heat_equation.cfl_safety", 1.0)
+        self.declare_parameter("agents.max_velocity", 15.0)
+        self.declare_parameter("agents.agent_radius", 45.0)
+        self.declare_parameter("agents.min_kernel_val", 1e-8)
+        self.declare_parameter("agents.wall_avoidance_weight", 1.0)
+        self.declare_parameter("agents.observations_range", 45.0)
+        self.declare_parameter("gpr.obs_per_step", 10)
+        self.declare_parameter("gpr.obs_noise_std", 0.1)
+        self.declare_parameter("gpr.max_obs_dataset_size", 1000)
+        self.declare_parameter("gpr.flat_threshold", 0.1)
+        self.declare_parameter("gpr.gamma", 0.5)
+        self.declare_parameter("map.size", [300, 300])
+        self.declare_parameter("map.resolution", 1.0)
+        self.declare_parameter("map.path", "")
+        self.declare_parameter("goal_density.mean", [200.0, 200.0])
+        self.declare_parameter("goal_density.cov", [700.0, 0.0, 0.0, 700.0])
+        self.declare_parameter("ros.fmu_prefix", "")
+        self.declare_parameter("ros.command_topic", "command")
+        self.declare_parameter("ros.enable_fw_topic", "request_fw")
+        self.declare_parameter(
+            "ros.vehicle_local_position_topic", "/fmu/out/vehicle_local_position"
+        )
+        self.declare_parameter("ros.control_rate_hz", 60.0)
+        self.declare_parameter("ros.obs_publish_rate_hz", 1.0)
+        self.declare_parameter("ros.viz_enabled", True)
+        self.declare_parameter("ros.viz_rate_hz", 1.0)
+        self.declare_parameter("ros.viz_topic_prefix", "hedac/debug")
+        self.declare_parameter("ros.viz_frame_id", "map")
+        self.declare_parameter("ros.px4_anchor_xy", [100.0, 100.0])
+        self.declare_parameter("ros.boundary_enabled", True)
+        self.declare_parameter("ros.boundary_margin_cells", 50.0)
+        self.declare_parameter("ros.boundary_weight", 3.0)
+        self.declare_parameter("ros.viz_max_traj_points", 2000)
+        self.declare_parameter("ros.viz_observations_max_points", 100)
+        self.declare_parameter("ros.viz_mesh_resource", "")
+        self.declare_parameter("ros.viz_mesh_scale", 1.0)
 
-        self.declare_parameter("hedac_config_path", default_config)
-        config_path = str(self.get_parameter("hedac_config_path").value).strip()
-        if not config_path:
-            raise ValueError(
-                "Parameter hedac_config_path is empty. Provide a HEDAC YAML config path."
-            )
+        np.random.seed(int(self._p("simulation.random_seed")))
 
-        if not os.path.isabs(config_path):
-            config_path = os.path.abspath(config_path)
-
-        self.config_path = config_path
-        self.params = HEDACParams.from_yaml(self.config_path)
-
-        np.random.seed(int(self.params.random_seed))
-
-        self.map_loader = self._create_map_loader()
-        self.map_array = self.map_loader.load()
-        self.goal_density = self._create_goal_density()
-        self.hedac = HEDACAlgorithm(self.params, self.map_loader, self.goal_density)
-
-        self.fmu_prefix = str(self.params.get("ros.fmu_prefix", "") or "")
-        self.command_topic = str(self.params.get("ros.command_topic", "command") or "command")
-        self.enable_fw_topic = str(self.params.get("ros.enable_fw_topic", "request_fw") or "request_fw")
+        # Cache commonly used params
+        self.fmu_prefix = str(self._p("ros.fmu_prefix") or "")
+        self.command_topic = str(self._p("ros.command_topic") or "command")
+        self.enable_fw_topic = str(self._p("ros.enable_fw_topic") or "request_fw")
         self.vehicle_local_position_topic = str(
-            self.params.get(
-                "ros.vehicle_local_position_topic", "/fmu/out/vehicle_local_position"
-            )
+            self._p("ros.vehicle_local_position_topic")
             or "/fmu/out/vehicle_local_position"
         )
-        self.control_rate_hz = float(self.params.get("ros.control_rate_hz", 10.0) or 10.0)
+        self.control_rate_hz = float(self._p("ros.control_rate_hz") or 10.0)
+        self.resolution = float(self._p("map.resolution"))
 
-        self.viz_enabled = bool(self.params.get("ros.viz_enabled", False))
-        self.viz_rate_hz = float(self.params.get("ros.viz_rate_hz", 1.0) or 1.0)
+        self.viz_enabled = bool(self._p("ros.viz_enabled"))
+        self.viz_rate_hz = float(self._p("ros.viz_rate_hz") or 1.0)
         self.viz_topic_prefix = str(
-            self.params.get("ros.viz_topic_prefix", "hedac/debug") or "hedac/debug"
+            self._p("ros.viz_topic_prefix") or "hedac/debug"
         ).strip("/")
         if not self.viz_topic_prefix:
             self.viz_topic_prefix = "hedac/debug"
-        self.viz_frame_id = str(self.params.get("ros.viz_frame_id", "map") or "map")
-        px4_anchor_xy = self.params.get("ros.px4_anchor_xy", None)
+        self.viz_frame_id = str(self._p("ros.viz_frame_id") or "map")
+
+        px4_anchor_xy_val = self._p("ros.px4_anchor_xy")
         self.px4_anchor_xy = (
-            None if px4_anchor_xy is None else np.array(px4_anchor_xy, dtype=float).reshape(2)
+            None
+            if not px4_anchor_xy_val
+            else np.array(px4_anchor_xy_val, dtype=float).reshape(2)
         )
         self.px4_to_map_offset_xy: Optional[np.ndarray] = None
-        self.boundary_enabled = bool(self.params.get("ros.boundary_enabled", True))
-        self.boundary_margin_cells = float(
-            self.params.get("ros.boundary_margin_cells", 50.0) or 50.0
-        )
-        self.boundary_weight = float(self.params.get("ros.boundary_weight", 3.0) or 3.0)
-        self.viz_max_traj_points = int(self.params.get("ros.viz_max_traj_points", 2000) or 2000)
+
+        self.boundary_enabled = bool(self._p("ros.boundary_enabled"))
+        self.boundary_margin_cells = float(self._p("ros.boundary_margin_cells") or 50.0)
+        self.boundary_weight = float(self._p("ros.boundary_weight") or 3.0)
+        self.viz_max_traj_points = int(self._p("ros.viz_max_traj_points") or 2000)
         self.viz_observations_max_points = int(
-            self.params.get("ros.viz_observations_max_points", 300) or 300
+            self._p("ros.viz_observations_max_points") or 100
         )
-        self.viz_mesh_resource = str(self.params.get("ros.viz_mesh_resource", "") or "").strip()
-        self.viz_mesh_scale = float(self.params.get("ros.viz_mesh_scale", 1.0) or 1.0)
+        self.viz_mesh_resource = str(self._p("ros.viz_mesh_resource") or "").strip()
+        self.viz_mesh_scale = float(self._p("ros.viz_mesh_scale") or 1.0)
 
         if self.control_rate_hz <= 0.0:
             self.get_logger().warn("ros.control_rate_hz must be > 0. Using 10.0 Hz.")
             self.control_rate_hz = 10.0
         if self.viz_enabled and self.viz_rate_hz <= 0.0:
-            self.get_logger().warn("ros.viz_rate_hz must be > 0. Disabling visualization publishers.")
+            self.get_logger().warn(
+                "ros.viz_rate_hz must be > 0. Disabling visualization publishers."
+            )
             self.viz_enabled = False
+
+        self.map_loader = self._create_map_loader()
+        self.map_array = self.map_loader.load()
+        self.goal_density = self._create_goal_density()
+
+        self.hedac = HEDACAlgorithm(
+            map_loader=self.map_loader,
+            goal_density=self.goal_density,
+            dt=float(self._p("simulation.dt")),
+            alpha=float(self._p("heat_equation.alpha")),
+            source_strength=float(self._p("heat_equation.source_strength")),
+            beta=float(self._p("heat_equation.beta")),
+            local_cooling=float(self._p("heat_equation.local_cooling")),
+            cfl_safety=float(self._p("heat_equation.cfl_safety")),
+            max_velocity=float(self._p("agents.max_velocity")),
+            agent_radius=float(self._p("agents.agent_radius")),
+            min_kernel_val=float(self._p("agents.min_kernel_val")),
+            wall_avoidance_weight=float(self._p("agents.wall_avoidance_weight")),
+            resolution=self.resolution,
+        )
+
+        self.obs_noise_std = float(self._p("gpr.obs_noise_std"))
+        self.obs_per_step = int(self._p("gpr.obs_per_step"))
+        self.max_size = int(self._p("gpr.max_obs_dataset_size"))
+        self.flat_threshold = float(self._p("gpr.flat_threshold"))
+        self.gamma = float(self._p("gpr.gamma"))
+
+        # Observations dataset accumulator for GP server
+        self.observations_dataset: np.ndarray = np.empty((0, 3), dtype=float)
 
         px4_qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -197,8 +235,12 @@ class HEDACPX4Node(Node):
         self.fw_request_sent = False
 
         self.vtol_vehicle_status = VtolVehicleStatus()
-        self.create_subscription(VtolVehicleStatus, self._topic("/fmu/out/vtol_vehicle_status"), self._vtol_cb, px4_qos)
-
+        self.create_subscription(
+            VtolVehicleStatus,
+            self._topic("/fmu/out/vtol_vehicle_status"),
+            self._vtol_cb,
+            px4_qos,
+        )
 
         resolved_pos_topic = self._topic(self.vehicle_local_position_topic)
         resolved_cmd_topic = self._topic(self.command_topic)
@@ -214,19 +256,57 @@ class HEDACPX4Node(Node):
             resolved_cmd_topic,
             command_qos,
         )
-
         self.request_fw_publisher = self.create_publisher(
             Empty,
             self._topic(self.enable_fw_topic),
             command_qos,
         )
 
+        # Observations publisher for GP server
+        obs_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
+        self.obs_data_publisher = self.create_publisher(
+            Float32MultiArray,
+            self._topic("hedac/observations"),
+            obs_qos,
+        )
+        obs_publish_rate_hz = float(self._p("ros.obs_publish_rate_hz") or 1.0)
+        if obs_publish_rate_hz > 0:
+            self.obs_timer = self.create_timer(
+                1.0 / obs_publish_rate_hz, self._obs_publish_callback
+            )
+
+        sub_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,  # or larger if you want a bigger local queue
+        )
+        self.create_subscription(
+            OccupancyGrid,
+            "gp_server/mean",
+            self._gp_mean_cb,
+            sub_qos,
+        )
+        self.create_subscription(
+            OccupancyGrid,
+            "gp_server/std",
+            self._gp_std_cb,
+            sub_qos,
+        )
+        self.gp_mean_map = None
+        self.gp_std_map = None
+
         timer_period = 1.0 / self.control_rate_hz
         self.timer = self.create_timer(timer_period, self._timer_callback)
 
         self.pose_publisher = None
         self.path_publisher = None
-        self.observations_publisher = None
+        self.observations_viz_publisher = None
         self.goal_density_publisher = None
         self.density_publisher = None
         self.coverage_density_publisher = None
@@ -239,7 +319,7 @@ class HEDACPX4Node(Node):
             self.path_publisher = self.create_publisher(
                 Path, self._topic(f"{topic_prefix}/path"), 1
             )
-            self.observations_publisher = self.create_publisher(
+            self.observations_viz_publisher = self.create_publisher(
                 Path, self._topic(f"{topic_prefix}/observations"), 1
             )
             self.goal_density_publisher = self.create_publisher(
@@ -258,7 +338,7 @@ class HEDACPX4Node(Node):
 
         self.get_logger().info(
             "HEDAC PX4 node started "
-            f"config={self.config_path} map={self.map_array.shape} "
+            f"map={self.map_array.shape} "
             f"cmd_topic={resolved_cmd_topic} pos_topic={resolved_pos_topic} "
             f"rate={self.control_rate_hz:.1f}Hz viz={'on' if self.viz_enabled else 'off'}"
         )
@@ -271,44 +351,59 @@ class HEDACPX4Node(Node):
             f"margin={self.boundary_margin_cells:.1f} weight={self.boundary_weight:.2f}"
         )
 
+    def _p(self, name: str):
+        """Get parameter value by name."""
+        return self.get_parameter(name).value
+
     def _vtol_cb(self, msg: VtolVehicleStatus) -> None:
         self.vtol_vehicle_status = msg
 
     def _is_vtol_fw(self) -> bool:
-        return self.vtol_vehicle_status.vehicle_vtol_state == VtolVehicleStatus.VEHICLE_VTOL_STATE_FW
+        return (
+            self.vtol_vehicle_status.vehicle_vtol_state
+            == VtolVehicleStatus.VEHICLE_VTOL_STATE_FW
+        )
+    
+    def _gp_mean_cb(self, msg: OccupancyGrid) -> None:  
+        width = msg.info.width
+        height = msg.info.height
+        data = np.array(msg.data, dtype=float).reshape((height, width))
+        self.gp_mean_map = data
+
+    def _gp_std_cb(self, msg: OccupancyGrid) -> None:  
+        width = msg.info.width
+        height = msg.info.height
+        data = np.array(msg.data, dtype=float).reshape((height, width))
+        self.gp_std_map = data
 
     def _create_map_loader(self) -> MapLoader:
-        map_config = self.params.map_config
+        map_path = str(self._p("map.path")).strip()
+        resolution = float(self._p("map.resolution"))
 
-        map_path = map_config.get("path")
-        if map_path is not None:
-            map_path_str = str(map_path)
-            if not os.path.isabs(map_path_str):
-                config_dir = os.path.dirname(self.config_path)
-                map_path_str = os.path.join(config_dir, map_path_str)
-            return MapLoader(map_path=map_path_str, resolution=float(self.params.resolution))
+        if map_path:
+            if not os.path.isabs(map_path):
+                package_share = get_package_share_directory("hedac_ros2")
+                map_path = os.path.join(package_share, map_path)
+            return MapLoader(map_path=map_path, resolution=resolution)
 
-        size = map_config.get("size", [50, 50])
+        size = self._p("map.size")
         if len(size) != 2:
             raise ValueError("map.size must contain exactly two values: [height, width]")
-
         size_tuple = (int(size[0]), int(size[1]))
-        return MapLoader(size=size_tuple, resolution=float(self.params.resolution))
+        return MapLoader(size=size_tuple, resolution=resolution)
 
     def _create_goal_density(self) -> np.ndarray:
-        mean = self.params.get("goal_density.mean", [self.map_array.shape[1] / 2.0, self.map_array.shape[0] / 2.0])
-        cov = self.params.get("goal_density.cov", [[self.map_array.shape[1] / 3.0, 0.0], [0.0, self.map_array.shape[0] / 3.0]])
-        if mean is not None and cov is not None:
-            mean_array = np.array(mean, dtype=float).reshape(1, 2)
-            cov_array = np.array(cov, dtype=float).reshape(1, 2, 2)
-            grid_x, grid_y = np.meshgrid(np.arange(self.map_array.shape[1]), np.arange(self.map_array.shape[0]))
-            grid_points = np.column_stack([grid_x.ravel(), grid_y.ravel()])
-            goal_density = create_gaussian_goal_density(
-                grid_points, mean_array, cov_array, self.map_array.shape, self.map_array
-            )
-        else:
-            raise ValueError("Invalid goal density configuration. Provide either a valid mean and covariance or implement a different goal density type.")
-        return goal_density
+        mean = self._p("goal_density.mean")
+        cov_flat = self._p("goal_density.cov")
+        mean_array = np.array(mean, dtype=float).reshape(1, 2)
+        cov_array = np.array(cov_flat, dtype=float).reshape(1, 2, 2)
+        grid_x, grid_y = np.meshgrid(
+            np.arange(self.map_array.shape[1]), np.arange(self.map_array.shape[0])
+        )
+        grid_points = np.column_stack([grid_x.ravel(), grid_y.ravel()])
+        return create_gaussian_goal_density(
+            grid_points, mean_array, cov_array, self.map_array.shape, self.map_array
+        )
 
     def _topic(self, topic_name: str) -> str:
         topic = topic_name.strip()
@@ -329,13 +424,16 @@ class HEDACPX4Node(Node):
         if not self.viz_mesh_resource:
             return ""
 
-        if self.viz_mesh_resource.startswith("package://") or self.viz_mesh_resource.startswith("file://"):
+        if self.viz_mesh_resource.startswith("package://") or self.viz_mesh_resource.startswith(
+            "file://"
+        ):
             return self.viz_mesh_resource
 
         if os.path.isabs(self.viz_mesh_resource):
             return f"file://{self.viz_mesh_resource}"
 
-        resolved = os.path.join(os.path.dirname(self.config_path), self.viz_mesh_resource)
+        package_share = get_package_share_directory("hedac_ros2")
+        resolved = os.path.join(package_share, self.viz_mesh_resource)
         return f"file://{os.path.abspath(resolved)}"
 
     def _vehicle_local_position_cb(self, msg: VehicleLocalPosition) -> None:
@@ -371,8 +469,8 @@ class HEDACPX4Node(Node):
             self.external_agent = VirtualAgent(
                 x0=mapped_xy.copy(),
                 theta0=heading,
-                observations_range=float(self.params.observations_range),
-                observations_count=int(self.params.get("gpr.obs_per_step", 10) or 10),
+                observations_range=float(self._p("agents.observations_range")),
+                observations_count=int(self._p("gpr.obs_per_step")),
                 agent_id=0,
             )
             self.hedac.set_external_agent(self.external_agent)
@@ -399,6 +497,48 @@ class HEDACPX4Node(Node):
         was_clamped = not (math.isclose(x, clamped_x) and math.isclose(y, clamped_y))
 
         return np.array([clamped_x, clamped_y], dtype=float), was_clamped
+
+    def _obs_publish_callback(self) -> None:
+        """Sense environment, accumulate observations, and publish to GP server."""
+        if self.external_agent is None:
+            return
+
+        new_obs = self.external_agent.sense_environment_gp(
+            self.goal_density,
+            noise_std=self.obs_noise_std,
+            n_samples=self.obs_per_step,
+        )
+
+        if new_obs.size > 0:
+            if self.observations_dataset.size == 0:
+                self.observations_dataset = new_obs
+            else:
+                self.observations_dataset = np.vstack(
+                    (self.observations_dataset, new_obs)
+                )
+
+            
+            if self.max_size > 0 and self.observations_dataset.shape[0] > self.max_size:
+                self.observations_dataset = self.observations_dataset[-self.max_size:]
+
+        if self.observations_dataset.size > 0:
+            flat = self.observations_dataset.flatten().tolist()
+            self.obs_data_publisher.publish(Float32MultiArray(data=flat))
+
+    def _combine_mean_std_density(self) -> np.ndarray:
+        """Combine mean and std into a goal density map without final normalization."""
+        mean_clipped = np.maximum(self.gp_mean_map, 0)
+        std_clipped = np.maximum(self.gp_std_map, 0)
+        # min-Max normalize
+        mean_norm = min_max_normalize(mean_clipped)
+        std_norm = min_max_normalize(std_clipped)
+
+        # combined = np.exp(mean_norm) + np.exp(std_norm) - 2
+        combined = mean_norm + self.gamma * std_norm
+        combined = np.maximum(combined, 0)
+        combined = np.where(combined < self.flat_threshold, 0.0, combined)
+
+        return min_max_normalize(combined)
 
     def _timer_callback(self) -> None:
         if self.vehicle_local_position is None:
@@ -446,10 +586,15 @@ class HEDACPX4Node(Node):
         if not np.isfinite(current_heading):
             current_heading = self.last_heading_rad
 
+        if self.gp_mean_map is not None and self.gp_std_map is not None:
+            combined_density = self._combine_mean_std_density()
+            self.hedac.update_goal_density(combined_density)
+        else:
+            self.hedac.update_goal_density(np.ones_like(self.goal_density))
+
         desired_velocity, desired_heading = self.hedac.compute_velocity_heading_command(
             map_xy,
             heading=current_heading,
-            step_num=self.step_num,
         )
         self.step_num += 1
 
@@ -492,12 +637,6 @@ class HEDACPX4Node(Node):
         if was_clamped and (
             self.last_clip_log_ns is None or (now_ns - self.last_clip_log_ns) >= 1_000_000_000
         ):
-            self.get_logger().warn(
-                "PX4 local position outside HEDAC map bounds; clipping applied "
-                f"raw_px4=({raw_px4_x:.1f}, {raw_px4_y:.1f}) "
-                f"mapped=({mapped_px4_x:.1f}, {mapped_px4_y:.1f}) "
-                f"map=({map_xy[0]:.1f}, {map_xy[1]:.1f})."
-            )
             self.last_clip_log_ns = now_ns
 
         if self.last_log_ns is None or (now_ns - self.last_log_ns) >= 1_000_000_000:
@@ -505,13 +644,14 @@ class HEDACPX4Node(Node):
             if self.hedac.ergodic_metrics:
                 erg_metric = float(self.hedac.ergodic_metrics[-1])
 
+            gp_active = self.gp_mean_map is not None
+            n_obs = self.observations_dataset.shape[0]
             self.get_logger().info(
-                f"Published cmd_vec=({cmd_vx:.2f},{cmd_vy:.2f},1) "
-                f"raw_px4_xy=({raw_px4_x:.1f},{raw_px4_y:.1f}) "
-                f"mapped_xy=({map_xy[0]:.1f},{map_xy[1]:.1f}) "
-                f"boundary_rep=({boundary_rep_x:.2f},{boundary_rep_y:.2f}) "
-                f"v_des=({desired_velocity[0]:.2f},{desired_velocity[1]:.2f}) "
-                f"erg={erg_metric:.6f}"
+                f"erg={erg_metric:.4f} "
+                f"pos=({map_xy[0]:.0f},{map_xy[1]:.0f}) "
+                f"gp={'active' if gp_active else 'inactive'} "
+                f"obs={n_obs} "
+                f"OK"
             )
             self.last_log_ns = now_ns
 
@@ -559,9 +699,12 @@ class HEDACPX4Node(Node):
         obs_msg = Path()
         obs_msg.header.frame_id = self.viz_frame_id
         obs_msg.header.stamp = now
-        dataset = self.hedac.dataset
+        dataset = self.observations_dataset
         if dataset is not None and dataset.size > 0:
-            if self.viz_observations_max_points > 0 and dataset.shape[0] > self.viz_observations_max_points:
+            if (
+                self.viz_observations_max_points > 0
+                and dataset.shape[0] > self.viz_observations_max_points
+            ):
                 dataset = dataset[-self.viz_observations_max_points :]
             for x, y in dataset[:, :2]:
                 pose = PoseStamped()
@@ -572,13 +715,13 @@ class HEDACPX4Node(Node):
                 pose.pose.position.z = 0.0
                 pose.pose.orientation.w = 1.0
                 obs_msg.poses.append(pose)
-        self.observations_publisher.publish(obs_msg)
+        self.observations_viz_publisher.publish(obs_msg)
 
         grid_msg = OccupancyGrid()
         grid_msg.header.frame_id = self.viz_frame_id
         grid_msg.header.stamp = now
         grid_msg.info.map_load_time = now
-        grid_msg.info.resolution = float(self.params.resolution)
+        grid_msg.info.resolution = self.resolution
         grid_msg.info.width = int(self.map_array.shape[1])
         grid_msg.info.height = int(self.map_array.shape[0])
         grid_msg.info.origin.orientation.w = 1.0
@@ -593,15 +736,12 @@ class HEDACPX4Node(Node):
         combined_grid_msg.header.frame_id = self.viz_frame_id
         combined_grid_msg.header.stamp = now
         combined_grid_msg.info.map_load_time = now
-        combined_grid_msg.info.resolution = float(self.params.resolution)
+        combined_grid_msg.info.resolution = self.resolution
         combined_grid_msg.info.width = int(self.map_array.shape[1])
         combined_grid_msg.info.height = int(self.map_array.shape[0])
         combined_grid_msg.info.origin.orientation.w = 1.0
 
-        density = self.hedac.current_goal_density
-        if density is None:
-            density = self.goal_density
-        density = min_max_normalize(np.nan_to_num(density, copy=False))
+        density = min_max_normalize(np.nan_to_num(self.hedac.goal_density, copy=False))
         combined_occ_data = np.round(density * 100.0).astype(np.int8)
         combined_occ_data[self.map_array == 1] = -1
         combined_grid_msg.data = combined_occ_data.flatten().tolist()
@@ -611,7 +751,7 @@ class HEDACPX4Node(Node):
         coverage_grid_msg.header.frame_id = self.viz_frame_id
         coverage_grid_msg.header.stamp = now
         coverage_grid_msg.info.map_load_time = now
-        coverage_grid_msg.info.resolution = float(self.params.resolution)
+        coverage_grid_msg.info.resolution = self.resolution
         coverage_grid_msg.info.width = int(self.map_array.shape[1])
         coverage_grid_msg.info.height = int(self.map_array.shape[0])
         coverage_grid_msg.info.origin.orientation.w = 1.0
