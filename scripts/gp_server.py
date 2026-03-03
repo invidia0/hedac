@@ -18,6 +18,15 @@ from std_msgs.msg import Float32MultiArray
 from hedac_ros2.utils import min_max_normalize
 
 
+def _instance_to_prefix(inst: int) -> str:
+    """Convert a PX4 instance number to a ROS 2 topic prefix.
+
+    Instance 0 → ``""``  (unprefixed, compatible with single-robot convention)
+    Instance N → ``"/px4_N"``
+    """
+    return "" if inst == 0 else f"/px4_{inst}"
+
+
 class GPServerNode(Node):
     """Centralized GP server that merges observations from all robots and publishes shared posterior."""
 
@@ -40,11 +49,9 @@ class GPServerNode(Node):
         self.grid_points = np.column_stack((grid_x.ravel(), grid_y.ravel()))
 
         # GP model (same kernel as HEDACAlgorithm)
-        kernel = (
-            C(1.0, constant_value_bounds=(1e-3, 1e3))
-            * RBF(length_scale=1.0, length_scale_bounds=(1e-3, 1e3))
-            + WhiteKernel(noise_level=1e-3, noise_level_bounds=(1e-5, 1e1))
-        )
+        kernel = C(1.0, constant_value_bounds=(1e-3, 1e3)) * RBF(
+            length_scale=1.0, length_scale_bounds=(1e-3, 1e3)
+        ) + WhiteKernel(noise_level=1e-3, noise_level_bounds=(1e-5, 1e1))
         self.gpr_model = GaussianProcessRegressor(
             kernel=kernel,
             alpha=1e-5,
@@ -73,16 +80,23 @@ class GPServerNode(Node):
         self.flat_threshold = float(self._p("gpr.flat_threshold"))
 
         # GP server config
-        self.declare_parameter("gp_server.fmu_prefixes", ["/px4_0"])
+        self.declare_parameter("gp_server.px4_instances", "0")
         self.declare_parameter("gp_server.observations_topic", "hedac/observations")
         self.declare_parameter("gp_server.publish_rate_hz", 1.0)
         self.declare_parameter("gp_server.mean_topic", "gp_server/mean")
         self.declare_parameter("gp_server.std_topic", "gp_server/std")
         self.declare_parameter("gp_server.dataset_topic", "gp_server/dataset")
         self.declare_parameter("gp_server.frame_id", "map")
-        self.declare_parameter("gp_server.combined_density_topic", "gp_server/combined_density")
+        self.declare_parameter(
+            "gp_server.combined_density_topic", "gp_server/combined_density"
+        )
 
-        fmu_prefixes = list(self._p("gp_server.fmu_prefixes"))
+        raw_instances = str(self._p("gp_server.px4_instances"))
+        fmu_prefixes = [
+            _instance_to_prefix(int(x.strip()))
+            for x in raw_instances.split(",")
+            if x.strip()
+        ]
         observations_topic_suffix = str(self._p("gp_server.observations_topic"))
         publish_rate_hz = float(self._p("gp_server.publish_rate_hz") or 1.0)
         self.mean_topic = str(self._p("gp_server.mean_topic"))
@@ -122,7 +136,9 @@ class GPServerNode(Node):
                 lambda msg, rid=robot_id: self._observations_callback(msg, rid),
                 obs_qos,
             )
-            self.get_logger().info(f"Subscribed to robot {robot_id} observations on {topic}")
+            self.get_logger().info(
+                f"Subscribed to robot {robot_id} observations on {topic}"
+            )
 
         # Publishers
         pub_qos = QoSProfile(
@@ -131,15 +147,21 @@ class GPServerNode(Node):
             history=HistoryPolicy.KEEP_LAST,
             depth=1,
         )
-        self.mean_publisher = self.create_publisher(OccupancyGrid, self.mean_topic, pub_qos)
-        self.std_publisher = self.create_publisher(OccupancyGrid, self.std_topic, pub_qos)
+        self.mean_publisher = self.create_publisher(
+            OccupancyGrid, self.mean_topic, pub_qos
+        )
+        self.std_publisher = self.create_publisher(
+            OccupancyGrid, self.std_topic, pub_qos
+        )
         self.combined_density_publisher = self.create_publisher(
             OccupancyGrid, self.combined_density_topic, pub_qos
         )
-        self.dataset_publisher = self.create_publisher(Path, self.dataset_topic, 1)
+        # self.dataset_publisher = self.create_publisher(Path, self.dataset_topic, 1)
 
         # Timer
-        self.timer = self.create_timer(1.0 / publish_rate_hz, self._gp_update_and_publish)
+        self.timer = self.create_timer(
+            1.0 / publish_rate_hz, self._gp_update_and_publish
+        )
 
         self.get_logger().info(
             f"GP server started: map={self.map_array.shape} "
@@ -177,7 +199,10 @@ class GPServerNode(Node):
         self._tick += 1
 
         # Use persistent server dataset
-        if self.server_dataset is None or self.server_dataset.shape[0] < self.min_samples:
+        if (
+            self.server_dataset is None
+            or self.server_dataset.shape[0] < self.min_samples
+        ):
             self.get_logger().info(
                 f"GP fit skipped: not enough total samples across all robots "
             )
@@ -224,11 +249,16 @@ class GPServerNode(Node):
         mean_norm = min_max_normalize(np.maximum(self.gp_mean, 0))
         std_norm = np.maximum(self.gp_std_normalized, 0)
         gp_combined_raw = mean_norm + self.gamma * std_norm
-        gp_combined_raw = np.where(gp_combined_raw < self.flat_threshold, 0.0, gp_combined_raw)
+        gp_combined_raw = np.where(
+            gp_combined_raw < self.flat_threshold, 0.0, gp_combined_raw
+        )
         self.gp_combined = min_max_normalize(gp_combined_raw)
 
         # Cap dataset size: keep most informative samples (highest |observed − GP_predicted|)
-        if self.max_dataset_size is not None and combined.shape[0] > self.max_dataset_size:
+        if (
+            self.max_dataset_size is not None
+            and combined.shape[0] > self.max_dataset_size
+        ):
             y_hat = self.gpr_model.predict(combined[:, :2])
             residuals = np.abs(combined[:, 2] - y_hat)
             keep = np.argsort(residuals)[::-1][: self.max_dataset_size]
@@ -241,22 +271,24 @@ class GPServerNode(Node):
         self._new_data_arrived = False
         self._last_fit_tick = self._tick
 
-        self.get_logger().info(
-            f"GP fit: n_obs={combined.shape[0]} tick={self._tick}"
-        )
+        self.get_logger().info(f"GP fit: n_obs={combined.shape[0]} tick={self._tick}")
 
         self._publish_maps(combined)
 
     def _filter_by_uncertainty(self, observations: np.ndarray) -> np.ndarray:
         if self.gp_std_normalized is None or observations.size == 0:
             return observations
-        std_vals = self._sample_map_at_points(self.gp_std_normalized, observations[:, :2])
+        std_vals = self._sample_map_at_points(
+            self.gp_std_normalized, observations[:, :2]
+        )
         keep = std_vals > float(self.take_threshold)
         filtered = observations[keep]
         # If nothing passes filter, return all (avoid empty dataset on startup)
         return filtered if filtered.shape[0] > 0 else observations
 
-    def _sample_map_at_points(self, map_values: np.ndarray, points: np.ndarray) -> np.ndarray:
+    def _sample_map_at_points(
+        self, map_values: np.ndarray, points: np.ndarray
+    ) -> np.ndarray:
         """Nearest-neighbour sampling of a 2D map at (x, y) float points."""
         h, w = map_values.shape
         xs = np.clip(np.round(points[:, 0]).astype(int), 0, w - 1)
@@ -293,20 +325,20 @@ class GPServerNode(Node):
                 self._make_occupancy_grid(self.gp_combined, now)
             )
 
-        # Publish combined dataset as Path for Rviz
-        path_msg = Path()
-        path_msg.header.frame_id = self.frame_id
-        path_msg.header.stamp = now
-        for x, y in combined[:, :2]:
-            pose = PoseStamped()
-            pose.header.frame_id = self.frame_id
-            pose.header.stamp = now
-            pose.pose.position.x = float(x)
-            pose.pose.position.y = float(y)
-            pose.pose.position.z = 0.0
-            pose.pose.orientation.w = 1.0
-            path_msg.poses.append(pose)
-        self.dataset_publisher.publish(path_msg)
+        # # Publish combined dataset as Path for Rviz
+        # path_msg = Path()
+        # path_msg.header.frame_id = self.frame_id
+        # path_msg.header.stamp = now
+        # for x, y in combined[:, :2]:
+        #     pose = PoseStamped()
+        #     pose.header.frame_id = self.frame_id
+        #     pose.header.stamp = now
+        #     pose.pose.position.x = float(x)
+        #     pose.pose.position.y = float(y)
+        #     pose.pose.position.z = 0.0
+        #     pose.pose.orientation.w = 1.0
+        #     path_msg.poses.append(pose)
+        # self.dataset_publisher.publish(path_msg)
 
 
 def main(args=None) -> None:

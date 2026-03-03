@@ -44,17 +44,8 @@ hedac_px4_node_1:
     ros.vehicle_local_position_topic: "/fmu/out/vehicle_local_position"
     ros.control_rate_hz: 60.0
     ros.obs_publish_rate_hz: 1.0
-    ros.viz_enabled: true
-    ros.viz_rate_hz: 1.0
-    ros.viz_topic_prefix: "hedac/debug_1"
-    ros.viz_frame_id: "map"
-    ros.px4_anchor_xy:
-      - 100.0
-      - 100.0
+    # ros.px4_anchor_xy is derived automatically from drones_config_path at launch time.
+    # Set it here only as a fallback when launching without drones_config_path.
     ros.boundary_enabled: true
     ros.boundary_margin_cells: 50.0
     ros.boundary_weight: 3.0
-    ros.viz_max_traj_points: 2000
-    ros.viz_observations_max_points: 100
-    ros.viz_mesh_resource: ""
-    ros.viz_mesh_scale: 1.0

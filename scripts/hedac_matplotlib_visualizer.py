@@ -18,15 +18,14 @@ class HEDACMatplotlibVisualizer(Node):
     def __init__(self) -> None:
         super().__init__("hedac_matplotlib_visualizer")
 
-        self.declare_parameter("num_robots", 1)
         self.declare_parameter("target_topic", "gp_server/combined_density")
         # Explicit comma-separated instance list, e.g. "1,2,3".
         # When set, overrides num_robots for prefix computation.
         # When empty, falls back to num_robots with offset 0 (legacy behaviour).
         self.declare_parameter("px4_instances", "")
 
-        n = int(self.get_parameter("num_robots").value or 1)
         raw_instances = str(self.get_parameter("px4_instances").value or "").strip()
+        n = len(raw_instances.split(",")) if raw_instances else 1
 
         if raw_instances:
             instances = sorted(

@@ -1,0 +1,24 @@
+vtol_rviz_visualizer:
+  ros__parameters:
+    px4_instances: "1,2"
+    frame_id: "map"
+    publish_rate_hz: 30.0
+    marker_topic: "/vtol_viz/markers"
+    trail_topic: "/vtol_viz/trails"
+    trail_enable: true
+    trail_z_mode: "altitude"
+    trail_max_points: 2000
+    trail_min_dist: 0.05
+    trail_width: 1.0
+    trail_alpha: 0.9
+    xy_topic: "hedac/map_position"
+    vlp_topic: "/fmu/out/vehicle_local_position"
+    odom_topic: "/fmu/out/vehicle_odometry"
+    att_topic: "/fmu/out/vehicle_attitude"
+    orientation_source: "vehicle_odometry"
+    quat_order: "wxyz"
+    model_dir: "/opt/PX4-Autopilot/Tools/simulation/gz/models/standard_vtol"
+    model_sdf: "model.sdf"
+    mesh_scale: [5.0, 5.0, 5.0]
+    mesh_xyz_offset: [0.0, 0.0, 0.0]
+    mesh_rpy_offset: [0.0, 0.0, 0.0]

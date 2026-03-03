@@ -1,5 +1,7 @@
 import os
 
+import yaml
+
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
@@ -34,12 +36,93 @@ def _instance_to_prefix(inst: int) -> str:
     return "" if inst == 0 else f"/px4_{inst}"
 
 
+def _compute_anchor_overrides_by_seq_idx(
+    drones_config_path: str, anchor_base: float
+) -> dict[int, list[float]]:
+    if not drones_config_path:
+        return {}
+    if not os.path.exists(drones_config_path):
+        print(
+            f"[hedac launch] drones_config_path not found: '{drones_config_path}' — "
+            "falling back to YAML ros.px4_anchor_xy values.",
+            flush=True,
+        )
+        return {}
+
+    with open(drones_config_path, encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+
+    fleet = cfg.get("fleet") or []
+    if not fleet:
+        print(
+            f"[hedac launch] no fleet entries in '{drones_config_path}' — "
+            "falling back to YAML ros.px4_anchor_xy values.",
+            flush=True,
+        )
+        return {}
+
+    fleet_sorted = sorted(fleet, key=lambda drone: int(drone["instance"]))
+    ref_pose = fleet_sorted[0].get("pose") or [0.0, 0.0]
+    ref_n = float(ref_pose[0])
+    ref_e = float(ref_pose[1])
+
+    overrides: dict[int, list[float]] = {}
+    for seq_idx, drone in enumerate(fleet_sorted):
+        pose = drone.get("pose") or [0.0, 0.0]
+        anchor = [
+            anchor_base + (float(pose[0]) - ref_n),
+            anchor_base + (float(pose[1]) - ref_e),
+        ]
+        overrides[seq_idx] = anchor
+
+    return overrides
+
+
+def _load_launch_defaults(package_share: str) -> dict[str, str]:
+    default_config_dir = os.path.join(package_share, "config")
+    defaults: dict[str, str] = {
+        "px4_instances": "1,2",
+        "px4_instance_offset": "0",
+        "hedac_config_dir": default_config_dir,
+        "gp_server_config_path": os.path.join(
+            package_share, "config", "gp_server_config.yaml"
+        ),
+        "drones_config_path": "/config/drones.yaml",
+        "anchor_base": "100.0",
+    }
+
+    launch_params_path = os.path.join(package_share, "config", "hedac_launch_params.yaml")
+    if not os.path.exists(launch_params_path):
+        return defaults
+
+    try:
+        with open(launch_params_path, encoding="utf-8") as f:
+            loaded = yaml.safe_load(f) or {}
+    except Exception as exc:
+        print(
+            f"[hedac launch] failed to read '{launch_params_path}': {exc} — "
+            "using built-in defaults.",
+            flush=True,
+        )
+        return defaults
+
+    for key in defaults:
+        if key in loaded and loaded[key] is not None:
+            defaults[key] = str(loaded[key])
+
+    return defaults
+
+
 def launch_setup(context, *args, **kwargs):
     instances = _parse_instances(context)
     config_dir = LaunchConfiguration("hedac_config_dir").perform(context)
     gp_cfg = LaunchConfiguration("gp_server_config_path").perform(context)
+    drones_cfg = LaunchConfiguration("drones_config_path").perform(context).strip()
+    anchor_base = float(LaunchConfiguration("anchor_base").perform(context))
+    launch_matplotlib_visualizer = LaunchConfiguration("launch_matplotlib_visualizer").perform(context)
 
     fmu_prefixes = [_instance_to_prefix(inst) for inst in instances]
+    anchor_overrides = _compute_anchor_overrides_by_seq_idx(drones_cfg, anchor_base)
 
     nodes = []
     for seq_idx, inst in enumerate(instances):
@@ -51,18 +134,20 @@ def launch_setup(context, *args, **kwargs):
             per_instance_cfg if os.path.exists(per_instance_cfg) else fallback_cfg
         )
 
+        params = [
+            config_path,
+            {"ros.fmu_prefix": prefix},
+        ]
+        if seq_idx in anchor_overrides:
+            params.append({"ros.px4_anchor_xy": anchor_overrides[seq_idx]})
+
         nodes.append(
             Node(
                 package="hedac_ros2",
                 executable="hedac_px4_node",
                 name=f"hedac_px4_node_{seq_idx}",
                 output="screen",
-                parameters=[
-                    config_path,
-                    # Flat-dict inline override: keys are parameter names, takes
-                    # precedence over the YAML file loaded above.
-                    {"ros.fmu_prefix": prefix},
-                ],
+                parameters=params,
             )
         )
 
@@ -74,20 +159,20 @@ def launch_setup(context, *args, **kwargs):
             output="screen",
             parameters=[
                 gp_cfg,
-                {"gp_server.fmu_prefixes": fmu_prefixes},
+                {"gp_server.px4_instances": ",".join(str(i) for i in instances)},
             ],
         )
     )
 
     # Visualizer node for debugging; can be launched separately if desired
-    nodes.append(
-        Node(
-            package="hedac_ros2",
-            executable="hedac_matplotlib_visualizer",
-            name="hedac_matplotlib_visualizer",
+    if launch_matplotlib_visualizer == "true":
+        nodes.append(
+            Node(
+                package="hedac_ros2",
+                executable="hedac_matplotlib_visualizer",
+                name="hedac_matplotlib_visualizer",
             output="screen",
             parameters=[
-                {"num_robots": len(instances)},
                 {"px4_instances": ",".join(str(i) for i in instances)},
             ],
         )
@@ -97,30 +182,19 @@ def launch_setup(context, *args, **kwargs):
 
 def generate_launch_description() -> LaunchDescription:
     package_share = get_package_share_directory("hedac_ros2")
-    default_config_dir = os.path.join(package_share, "config")
-    default_gp_server_config_path = os.path.join(
-        package_share, "config", "gp_server_config.yaml"
-    )
+    launch_defaults = _load_launch_defaults(package_share)
 
     px4_instances_arg = DeclareLaunchArgument(
         "px4_instances",
-        default_value="1,2",
+        default_value=launch_defaults["px4_instances"],
         description=(
             "Comma-separated list of PX4 instance numbers to spawn HEDAC nodes for, "
             "e.g. '1,2,3' or '10,11'. When set, overrides num_robots and px4_instance_offset."
         ),
     )
-    num_robots_arg = DeclareLaunchArgument(
-        "num_robots",
-        default_value="1",
-        description=(
-            "Number of robot HEDAC node instances to spawn. "
-            "Used together with px4_instance_offset when px4_instances is not set."
-        ),
-    )
     px4_instance_offset_arg = DeclareLaunchArgument(
         "px4_instance_offset",
-        default_value="0",
+        default_value=launch_defaults["px4_instance_offset"],
         description=(
             "PX4 instance number for the first robot. Subsequent robots get offset+1, offset+2, ... "
             "Set to 1 when your fleet uses instances 1,2,3,... (recommended for multi-robot). "
@@ -129,22 +203,44 @@ def generate_launch_description() -> LaunchDescription:
     )
     hedac_config_dir_arg = DeclareLaunchArgument(
         "hedac_config_dir",
-        default_value=default_config_dir,
+        default_value=launch_defaults["hedac_config_dir"],
         description="Directory containing per-robot hedac_px4_params_<i>.yaml config files.",
     )
     gp_server_config_arg = DeclareLaunchArgument(
         "gp_server_config_path",
-        default_value=default_gp_server_config_path,
+        default_value=launch_defaults["gp_server_config_path"],
         description="Path to GP server YAML configuration file.",
+    )
+    drones_config_path_arg = DeclareLaunchArgument(
+        "drones_config_path",
+        default_value=launch_defaults["drones_config_path"],
+        description=(
+            "Path to drones.yaml used to derive per-robot ros.px4_anchor_xy from spawn poses."
+        ),
+    )
+    anchor_base_arg = DeclareLaunchArgument(
+        "anchor_base",
+        default_value=launch_defaults["anchor_base"],
+        description=(
+            "Single shared anchor scalar (both North/East for reference robot)."
+        ),
+    )
+
+    matplotlib_visualizer_arg = DeclareLaunchArgument(
+        "launch_matplotlib_visualizer",
+        default_value="true",
+        description="Whether to launch the hedac_matplotlib_visualizer node for debugging.",
     )
 
     return LaunchDescription(
         [
             px4_instances_arg,
-            num_robots_arg,
             px4_instance_offset_arg,
             hedac_config_dir_arg,
             gp_server_config_arg,
+            drones_config_path_arg,
+            anchor_base_arg,
+            matplotlib_visualizer_arg,
             OpaqueFunction(function=launch_setup),
         ]
     )

@@ -74,7 +74,7 @@ ros2 run hedac_ros2 hedac_matplotlib_visualizer
 Or launch the visualizer with launch arguments:
 
 ```bash
-ros2 launch hedac_ros2 hedac_visualization.launch.py
+ros2 launch hedac_ros2 vtol_rviz_visualizer.launch.py
 ```
 
 Override config file:
@@ -295,3 +295,8 @@ hedac/
 - Original Paper:  [HEDAC: Heat Equation Driven Area Coverage](https://www.sciencedirect.com/science/article/pii/S0952197622004316)
 
 > Ivić, Stefan, Ante Sikirica, and Bojan Crnković. "Constrained multi-agent ergodic area surveying control based on finite element approximation of the potential field." Engineering applications of artificial intelligence 116 (2022): 105441.
+
+
+## TODO
+- Make a goal density publisher with its config file and make the hedac nodes subscribe to it, instead of having the GP-HEDAC node directly modify the HEDAC node's parameters. This would decouple the GP from the HEDAC implementation and allow for more flexible experimentation with different goal density generation methods.
+- Use the same format to handle the PX4 prefixes in all the node/launch files.

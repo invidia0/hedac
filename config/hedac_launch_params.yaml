@@ -1,0 +1,11 @@
+# Launch argument defaults for hedac_px4.launch.py
+# All values can still be overridden from the CLI, e.g.:
+# ros2 launch hedac_ros2 hedac_px4.launch.py anchor_base:=120.0
+
+px4_instances: "1,2"
+px4_instance_offset: "0"
+hedac_config_dir: "/ws/src/hedac/config"
+gp_server_config_path: "/ws/src/hedac/config/gp_server_config.yaml"
+drones_config_path: "/config/drones.yaml"
+anchor_base: "100.0"
+launch_matplotlib_visualizer: "false"

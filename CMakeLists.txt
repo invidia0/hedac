@@ -36,6 +36,12 @@ install(PROGRAMS
   RENAME gp_server
 )
 
+install(PROGRAMS
+  scripts/vtol_rviz_visualizer.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME vtol_rviz_visualizer
+)
+
 install(DIRECTORY
   launch
   config

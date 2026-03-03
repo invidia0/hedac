@@ -17,9 +17,8 @@ hedac_gp_server:
     gpr.gamma: 0.5
     gpr.flat_threshold: 0.2
 
-    # GP server config — one fmu_prefix entry per robot in the fleet.
-    gp_server.fmu_prefixes:
-      - ""
+    # GP server config — comma-separated PX4 instance numbers matching the fleet.
+    gp_server.px4_instances: "0"
     gp_server.observations_topic: "hedac/observations"
     gp_server.publish_rate_hz: 1.0
     gp_server.mean_topic: "gp_server/mean"
