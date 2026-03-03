@@ -7,20 +7,23 @@ hedac_gp_server:
     map.resolution: 1.0
 
     # GP fitting config
-    gpr.min_samples: 2
+    gpr.min_samples: 10
     gpr.fit_interval: 10
-    gpr.max_dataset_size: 400  # 0 = unlimited
-    gpr.use_filter: false
+    gpr.max_dataset_size: 200  # 0 = unlimited
+    gpr.use_filter: true
     gpr.take_threshold: 0.15
     gpr.remove_threshold: -1.0
+    gpr.convergence_threshold: 10.0   # OccupancyGrid units; exploration fades below this
+    gpr.gamma: 0.5
+    gpr.flat_threshold: 0.2
 
     # GP server config — one fmu_prefix entry per robot in the fleet.
     gp_server.fmu_prefixes:
-      - "/px4_0"
-      - "/px4_1"
+      - ""
     gp_server.observations_topic: "hedac/observations"
     gp_server.publish_rate_hz: 1.0
     gp_server.mean_topic: "gp_server/mean"
     gp_server.std_topic: "gp_server/std"
     gp_server.dataset_topic: "gp_server/dataset"
     gp_server.frame_id: "map"
+    gp_server.combined_density_topic: "gp_server/combined_density"

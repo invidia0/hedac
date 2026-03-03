@@ -1,7 +1,16 @@
-hedac_px4_node:
+# HEDAC PX4 node parameters for the second robot (sequential index 1).
+#
+# This file is loaded when launching with num_robots:=2 (or px4_instances:="1,2", etc.)
+# for the second vehicle. The ros.fmu_prefix is overridden at launch time to match
+# the actual PX4 instance number, so you do not need to change it here.
+#
+# To customise per-robot parameters (e.g. a different goal density or agent radius),
+# edit the values below. Parameters not present here fall back to ROS 2 defaults
+# declared in the node (see hedac_px4_node.py).
+hedac_px4_node_1:
   ros__parameters:
     simulation.dt: 0.1
-    simulation.random_seed: 42
+    simulation.random_seed: 43
     heat_equation.alpha: 0.5
     heat_equation.source_strength: 3.0
     heat_equation.beta: 8000.0
@@ -14,9 +23,7 @@ hedac_px4_node:
     agents.observations_range: 45.0
     gpr.obs_noise_std: 0.01
     gpr.obs_per_step: 5
-    gpr.max_obs_dataset_size: 500
-    gpr.flat_threshold: 0.1
-    gpr.gamma: 0.5
+    gpr.max_obs_dataset_size: 100
     map.size:
       - 300
       - 300
@@ -30,6 +37,7 @@ hedac_px4_node:
       - 0.0
       - 0.0
       - 700.0
+    # ros.fmu_prefix is overridden at launch time — this value is ignored.
     ros.fmu_prefix: ""
     ros.command_topic: "command"
     ros.enable_fw_topic: "request_fw"
@@ -38,7 +46,7 @@ hedac_px4_node:
     ros.obs_publish_rate_hz: 1.0
     ros.viz_enabled: true
     ros.viz_rate_hz: 1.0
-    ros.viz_topic_prefix: "hedac/debug"
+    ros.viz_topic_prefix: "hedac/debug_1"
     ros.viz_frame_id: "map"
     ros.px4_anchor_xy:
       - 100.0

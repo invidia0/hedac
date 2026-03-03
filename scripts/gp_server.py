@@ -59,6 +59,8 @@ class GPServerNode(Node):
         self.declare_parameter("gpr.use_filter", False)
         self.declare_parameter("gpr.take_threshold", 0.15)
         self.declare_parameter("gpr.remove_threshold", -1.0)
+        self.declare_parameter("gpr.gamma", 0.5)
+        self.declare_parameter("gpr.flat_threshold", 0.2)
 
         self.min_samples = int(self._p("gpr.min_samples"))
         self.fit_interval = int(self._p("gpr.fit_interval"))
@@ -67,6 +69,8 @@ class GPServerNode(Node):
         self.use_filter = bool(self._p("gpr.use_filter"))
         self.take_threshold = float(self._p("gpr.take_threshold"))
         self.remove_threshold = float(self._p("gpr.remove_threshold"))
+        self.gamma = float(self._p("gpr.gamma"))
+        self.flat_threshold = float(self._p("gpr.flat_threshold"))
 
         # GP server config
         self.declare_parameter("gp_server.fmu_prefixes", ["/px4_0"])
@@ -76,6 +80,7 @@ class GPServerNode(Node):
         self.declare_parameter("gp_server.std_topic", "gp_server/std")
         self.declare_parameter("gp_server.dataset_topic", "gp_server/dataset")
         self.declare_parameter("gp_server.frame_id", "map")
+        self.declare_parameter("gp_server.combined_density_topic", "gp_server/combined_density")
 
         fmu_prefixes = list(self._p("gp_server.fmu_prefixes"))
         observations_topic_suffix = str(self._p("gp_server.observations_topic"))
@@ -84,20 +89,24 @@ class GPServerNode(Node):
         self.std_topic = str(self._p("gp_server.std_topic"))
         self.dataset_topic = str(self._p("gp_server.dataset_topic"))
         self.frame_id = str(self._p("gp_server.frame_id"))
+        self.combined_density_topic = str(self._p("gp_server.combined_density_topic"))
 
-        # Per-robot dataset snapshots
+        # Per-robot dataset snapshots (used for change-detection only)
         self.robot_datasets: Dict[int, np.ndarray] = {}
+        # Persistent accumulated dataset across all robots
+        self.server_dataset: Optional[np.ndarray] = None
         self._new_data_arrived = False
         self._last_fit_tick = 0
         self._tick = 0
         self.gp_mean: Optional[np.ndarray] = None
         self.gp_std: Optional[np.ndarray] = None
         self.gp_std_normalized: Optional[np.ndarray] = None
+        self.gp_combined: Optional[np.ndarray] = None
 
         # QoS matching PX4 topics
-        px4_qos = QoSProfile(
+        obs_qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            durability=DurabilityPolicy.VOLATILE,
             history=HistoryPolicy.KEEP_LAST,
             depth=1,
         )
@@ -111,7 +120,7 @@ class GPServerNode(Node):
                 Float32MultiArray,
                 topic,
                 lambda msg, rid=robot_id: self._observations_callback(msg, rid),
-                px4_qos,
+                obs_qos,
             )
             self.get_logger().info(f"Subscribed to robot {robot_id} observations on {topic}")
 
@@ -124,6 +133,9 @@ class GPServerNode(Node):
         )
         self.mean_publisher = self.create_publisher(OccupancyGrid, self.mean_topic, pub_qos)
         self.std_publisher = self.create_publisher(OccupancyGrid, self.std_topic, pub_qos)
+        self.combined_density_publisher = self.create_publisher(
+            OccupancyGrid, self.combined_density_topic, pub_qos
+        )
         self.dataset_publisher = self.create_publisher(Path, self.dataset_topic, 1)
 
         # Timer
@@ -146,25 +158,32 @@ class GPServerNode(Node):
             )
             return
         observations = data.reshape(-1, 3)
+        # Uncertainty filtering with current GP std map (optional)
+        if self.use_filter and self.gp_std_normalized is not None:
+            observations = self._filter_by_uncertainty(observations)
         # Check if new data is different from existing for this robot (simple check)
-        if robot_id in self.robot_datasets:
-            if np.array_equal(observations, self.robot_datasets[robot_id]):
-                self._new_data_arrived = False
-                return  # No change
+        prev = self.robot_datasets.get(robot_id)
+        if prev is not None and np.array_equal(observations, prev):
+            return  # No change
         self.robot_datasets[robot_id] = observations
+        # Merge new observations into the persistent server dataset
+        if self.server_dataset is None:
+            self.server_dataset = observations.copy()
+        else:
+            self.server_dataset = np.vstack([self.server_dataset, observations])
         self._new_data_arrived = True
 
     def _gp_update_and_publish(self) -> None:
         self._tick += 1
 
-        # Merge all robot datasets
-        if not self.robot_datasets:
+        # Use persistent server dataset
+        if self.server_dataset is None or self.server_dataset.shape[0] < self.min_samples:
+            self.get_logger().info(
+                f"GP fit skipped: not enough total samples across all robots "
+            )
             return
 
-        combined = np.vstack(list(self.robot_datasets.values()))
-
-        if combined.shape[0] < self.min_samples:
-            return
+        combined = self.server_dataset.copy()
 
         # Republish last result if no new data
         if not self._new_data_arrived:
@@ -187,19 +206,10 @@ class GPServerNode(Node):
         combined = rev[np.sort(unique_indices)]
 
         # Apply uncertainty filter if available
-        if self.use_filter and self.gp_std_normalized is not None:
-            combined = self._filter_by_uncertainty(combined)
+        # if self.use_filter and self.gp_std_normalized is not None:
+        #     combined = self._filter_by_uncertainty(combined)
 
-        # Cap dataset size
-        if self.max_dataset_size is not None and combined.shape[0] > self.max_dataset_size:
-            if self.gp_std_normalized is not None:
-                std_vals = self._sample_map_at_points(self.gp_std_normalized, combined[:, :2])
-                keep = np.argsort(std_vals)[-self.max_dataset_size:]
-                combined = combined[np.sort(keep)]
-            else:
-                combined = combined[-self.max_dataset_size:]
-
-        # Fit GP
+        # Fit GP with full deduplicated combined (may temporarily exceed max_dataset_size)
         try:
             self.gpr_model.fit(combined[:, :2], combined[:, 2])
             y_pred, y_std = self.gpr_model.predict(self.grid_points, return_std=True)
@@ -210,6 +220,24 @@ class GPServerNode(Node):
         self.gp_mean = y_pred.reshape(self.map_array.shape)
         self.gp_std = y_std.reshape(self.map_array.shape)
         self.gp_std_normalized = min_max_normalize(self.gp_std)
+
+        mean_norm = min_max_normalize(np.maximum(self.gp_mean, 0))
+        std_norm = np.maximum(self.gp_std_normalized, 0)
+        gp_combined_raw = mean_norm + self.gamma * std_norm
+        gp_combined_raw = np.where(gp_combined_raw < self.flat_threshold, 0.0, gp_combined_raw)
+        self.gp_combined = min_max_normalize(gp_combined_raw)
+
+        # Cap dataset size: keep most informative samples (highest |observed − GP_predicted|)
+        if self.max_dataset_size is not None and combined.shape[0] > self.max_dataset_size:
+            y_hat = self.gpr_model.predict(combined[:, :2])
+            residuals = np.abs(combined[:, 2] - y_hat)
+            keep = np.argsort(residuals)[::-1][: self.max_dataset_size]
+            combined = combined[np.sort(keep)]  # restore temporal order
+        elif self.max_dataset_size is not None:
+            combined = combined[-self.max_dataset_size :]
+
+        # Persist pruned dataset so future merges start from this pruned state
+        self.server_dataset = combined
         self._new_data_arrived = False
         self._last_fit_tick = self._tick
 
@@ -259,6 +287,11 @@ class GPServerNode(Node):
 
         self.mean_publisher.publish(self._make_occupancy_grid(self.gp_mean, now))
         self.std_publisher.publish(self._make_occupancy_grid(self.gp_std, now))
+
+        if self.gp_combined is not None:
+            self.combined_density_publisher.publish(
+                self._make_occupancy_grid(self.gp_combined, now)
+            )
 
         # Publish combined dataset as Path for Rviz
         path_msg = Path()
