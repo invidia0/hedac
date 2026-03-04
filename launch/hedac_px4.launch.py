@@ -84,6 +84,9 @@ def _load_launch_defaults(package_share: str) -> dict[str, str]:
         "px4_instances": "1,2",
         "px4_instance_offset": "0",
         "hedac_config_dir": default_config_dir,
+        "goal_density_config_path": os.path.join(
+            package_share, "config", "hedac_goal_density_publisher.yaml"
+        ),
         "gp_server_config_path": os.path.join(
             package_share, "config", "gp_server_config.yaml"
         ),
@@ -116,6 +119,7 @@ def _load_launch_defaults(package_share: str) -> dict[str, str]:
 def launch_setup(context, *args, **kwargs):
     instances = _parse_instances(context)
     config_dir = LaunchConfiguration("hedac_config_dir").perform(context)
+    goal_density_cfg = LaunchConfiguration("goal_density_config_path").perform(context)
     gp_cfg = LaunchConfiguration("gp_server_config_path").perform(context)
     drones_cfg = LaunchConfiguration("drones_config_path").perform(context).strip()
     anchor_base = float(LaunchConfiguration("anchor_base").perform(context))
@@ -124,7 +128,16 @@ def launch_setup(context, *args, **kwargs):
     fmu_prefixes = [_instance_to_prefix(inst) for inst in instances]
     anchor_overrides = _compute_anchor_overrides_by_seq_idx(drones_cfg, anchor_base)
 
-    nodes = []
+    nodes = [
+        Node(
+            package="hedac_ros2",
+            executable="hedac_goal_density_publisher",
+            name="hedac_goal_density_publisher",
+            output="screen",
+            parameters=[goal_density_cfg],
+        )
+    ]
+
     for seq_idx, inst in enumerate(instances):
         prefix = fmu_prefixes[seq_idx]
         # Use a per-instance YAML file when it exists, otherwise fall back to index-0 defaults.
@@ -206,6 +219,11 @@ def generate_launch_description() -> LaunchDescription:
         default_value=launch_defaults["hedac_config_dir"],
         description="Directory containing per-robot hedac_px4_params_<i>.yaml config files.",
     )
+    goal_density_config_arg = DeclareLaunchArgument(
+        "goal_density_config_path",
+        default_value=launch_defaults["goal_density_config_path"],
+        description="Path to true goal density publisher YAML configuration file.",
+    )
     gp_server_config_arg = DeclareLaunchArgument(
         "gp_server_config_path",
         default_value=launch_defaults["gp_server_config_path"],
@@ -237,6 +255,7 @@ def generate_launch_description() -> LaunchDescription:
             px4_instances_arg,
             px4_instance_offset_arg,
             hedac_config_dir_arg,
+            goal_density_config_arg,
             gp_server_config_arg,
             drones_config_path_arg,
             anchor_base_arg,

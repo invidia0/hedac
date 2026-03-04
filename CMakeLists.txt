@@ -25,6 +25,12 @@ install(PROGRAMS
 )
 
 install(PROGRAMS
+  scripts/hedac_goal_density_publisher.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME hedac_goal_density_publisher
+)
+
+install(PROGRAMS
   scripts/hedac_matplotlib_visualizer.py
   DESTINATION lib/${PROJECT_NAME}
   RENAME hedac_matplotlib_visualizer

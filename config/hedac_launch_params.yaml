@@ -5,6 +5,7 @@
 px4_instances: "1,2"
 px4_instance_offset: "0"
 hedac_config_dir: "/ws/src/hedac/config"
+goal_density_config_path: "/ws/src/hedac/config/hedac_goal_density_publisher.yaml"
 gp_server_config_path: "/ws/src/hedac/config/gp_server_config.yaml"
 drones_config_path: "/config/drones.yaml"
 anchor_base: "100.0"

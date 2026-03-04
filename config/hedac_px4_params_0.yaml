@@ -20,18 +20,11 @@ hedac_px4_node_0:
       - 300
     map.resolution: 1.0
     map.path: ""
-    goal_density.mean:
-      - 200.0
-      - 200.0
-    goal_density.cov:
-      - 700.0
-      - 0.0
-      - 0.0
-      - 700.0
     ros.fmu_prefix: ""
     ros.command_topic: "command"
     ros.enable_fw_topic: "request_fw"
     ros.vehicle_local_position_topic: "/fmu/out/vehicle_local_position"
+    ros.true_goal_density_topic: "/true_goal_density"
     ros.control_rate_hz: 60.0
     ros.obs_publish_rate_hz: 1.0
     # ros.px4_anchor_xy is derived automatically from drones_config_path at launch time.
